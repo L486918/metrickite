@@ -1,0 +1,20 @@
+{
+  "name": "metrickite",
+  "interface": {
+    "displayName": "MetricKite (溯鸢)"
+  },
+  "plugins": [
+    {
+      "name": "metrickite",
+      "source": {
+        "source": "local",
+        "path": "./plugins/metrickite"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Data & Analytics"
+    }
+  ]
+}

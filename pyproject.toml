@@ -1,0 +1,42 @@
+[project]
+name = "metrickite"
+version = "0.3.0"
+description = "MetricKite (溯鸢) — Apache Ossie-compliant deterministic semantic engine for AI Agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "jsonschema>=4.20",
+    "sqlglot>=25.0",
+    "duckdb>=1.1",
+    "pyarrow>=16.0",
+    "pandas>=2.2",
+    "fastmcp>=2.0",
+]
+
+[project.optional-dependencies]
+dbt = [
+    "dbt-duckdb>=1.11.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+metrickite = "metrickite.cli:main"
+metrickite-mcp = "metrickite.mcp_server.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/metrickite"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

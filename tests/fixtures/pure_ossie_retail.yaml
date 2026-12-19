@@ -1,0 +1,145 @@
+version: "0.3.0"
+name: pure_ossie_retail
+description: >
+  Pure zero-extension Apache Ossie v0.3.0 reference semantic model for retail order analytics.
+  Contains zero vendor-specific nonportable_extensions.
+
+ai_context:
+  instructions: >
+    Use this pure Apache Ossie model to analyze order revenue, net revenue, and unique active customers
+    by customer segment, country, product category, and order status.
+  synonyms:
+    - "retail orders"
+    - "ecommerce"
+  examples:
+    - "What is total revenue and unique customers by customer country?"
+
+datasets:
+  - name: dim_customers
+    source: retail.dim_customers
+    description: Customer master dimension table.
+    primary_key:
+      - customer_id
+    fields:
+      - name: customer_id
+        expression:
+          sql: customer_id
+        datatype: String
+      - name: segment
+        expression:
+          sql: segment
+        datatype: String
+        ai_context:
+          synonyms: ["客户分层", "customer tier"]
+      - name: country
+        expression:
+          sql: country
+        datatype: String
+
+  - name: dim_products
+    source: retail.dim_products
+    description: Product catalog dimension using unique_keys constraint.
+    unique_keys:
+      - [product_id]
+    fields:
+      - name: product_id
+        expression:
+          sql: product_id
+        datatype: String
+      - name: category
+        expression:
+          sql: category
+        datatype: String
+
+  - name: fct_orders
+    source: retail.fct_orders
+    description: Order line fact table with logical-to-physical field mappings.
+    primary_key:
+      - order_id
+    fields:
+      - name: order_id
+        expression:
+          sql: order_id
+        datatype: String
+      - name: customer_id
+        expression:
+          sql: customer_id
+        datatype: String
+      - name: product_id
+        expression:
+          sql: product_id
+        datatype: String
+      - name: order_date
+        expression:
+          sql: order_date
+        datatype: Date
+        dimension:
+          is_time: true
+      - name: status
+        expression:
+          sql: status
+        datatype: String
+        dimension:
+          is_time: false
+      - name: amount
+        expression:
+          sql: total_price
+        datatype: Decimal
+        description: Order gross amount mapped from physical total_price column.
+      - name: net_amount
+        expression:
+          sql: gross_price - discount
+        datatype: Decimal
+        description: Computed order net amount after discount.
+    metrics:
+      - name: total_revenue
+        description: Sum of order revenue across orders.
+        expression:
+          sql: SUM(amount)
+        datatype: Decimal
+        ai_context:
+          synonyms: ["总营收", "gross revenue"]
+          examples:
+            - "Show total revenue by country"
+      - name: unique_customers
+        description: Distinct count of ordering customers.
+        expression:
+          sql: COUNT(DISTINCT customer_id)
+        datatype: Integer
+        ai_context:
+          synonyms: ["下单用户数", "active buyers"]
+
+relationships:
+  - name: orders_to_customers
+    from: fct_orders
+    to: dim_customers
+    from_columns:
+      - customer_id
+    to_columns:
+      - customer_id
+    cardinality: ManyToOne
+
+  - name: orders_to_products
+    from: fct_orders
+    to: dim_products
+    from_columns:
+      - product_id
+    to_columns:
+      - product_id
+
+metrics:
+  - name: net_revenue
+    description: Model-level net revenue after order discounts.
+    expression:
+      sql: SUM(fct_orders.net_amount)
+    datatype: Decimal
+    ai_context:
+      synonyms: ["净收入", "net sales"]
+
+  - name: avg_revenue_per_customer
+    description: Average gross revenue per unique customer.
+    expression:
+      sql: total_revenue / unique_customers
+    datatype: Decimal
+    ai_context:
+      synonyms: ["客单贡献", "ARPU"]

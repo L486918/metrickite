@@ -1,0 +1,534 @@
+version: "0.3.0"
+name: commerce_ops_warehouse
+description: >
+  Apache Ossie v0.3.0 semantic model for the synthetic commerce & fulfillment operations warehouse.
+  Covers DWS daily order & shipment domains, DIM store dimension, and ADS monthly regional rollups.
+
+ai_context:
+  instructions: >
+    Analyze order fulfillment performance and shipment dispatch health across regions, cities,
+    sales channels, and store tiers. Use DWS metrics for arbitrary time ranges and drill-downs;
+    keep ADS metrics strictly at (month, region) grain.
+
+nonportable_extensions:
+  - vendor_name: METRICKITE
+    data:
+      v: "1.0"
+      requires:
+        - dialect
+        - playbook
+      dialect: duckdb
+      owner: metrickite-test-fixtures
+      playbook:
+        - "1. 大盘定位：先用 compare_periods 按 dim_store.region 对比当期与基期（左闭右开），识别异常大区。"
+        - "2. 贡献下钻：用 breakdown_contribution 沿 region -> city -> channel -> tier 逐层做 Rate/Mix 拆解，锁定头号拖累切片。"
+        - "3. 跨域联动：锁定异常切片后，通过 query_metrics 联合查询订单域与 dws_shipments 履约指标（ontime_dispatch_rate / delay_incident_cnt / incident_per_100_orders），并拉取 time_grain='day' 序列定位拐点。"
+        - "4. 禁止对 ads_region_sales_1m 的非可加指标做跨大区或跨月汇总；下钻或任意日期窗口请使用 dws_orders 派生指标。"
+
+datasets:
+  - name: dim_store
+    source: dim.dim_store
+    description: Store master dimension table (60 stores).
+    primary_key:
+      - store_id
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          kind: dim
+          layer: dim
+          allowed_grains: []
+    fields:
+      - name: store_id
+        expression:
+          sql: store_id
+        datatype: String
+        description: Unique store identifier (e.g. ST_TYO_001).
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["门店ID", "店铺编号", "store"]
+      - name: region
+        expression:
+          sql: region
+        datatype: String
+        description: Geographic operations region (APAC, EMEA, AMER).
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["大区", "区域", "area"]
+      - name: city
+        expression:
+          sql: city
+        datatype: String
+        description: City where the store operates.
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["城市", "地市"]
+      - name: opened_date
+        expression:
+          sql: opened_date
+        datatype: Date
+        description: Date when the store opened for operations.
+        dimension:
+          is_time: true
+        ai_context:
+          synonyms: ["开业日期", "上线日期"]
+      - name: channel
+        expression:
+          sql: channel
+        datatype: String
+        description: Sales fulfillment channel (ONLINE or RETAIL).
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["渠道", "履约渠道"]
+      - name: tier
+        expression:
+          sql: tier
+        datatype: String
+        description: Store format tier (FLAGSHIP, STANDARD, OUTLET).
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["门店等级", "店型"]
+      - name: floor_area_sqm
+        expression:
+          sql: floor_area_sqm
+        datatype: Decimal
+        description: Store floor area in square meters.
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["门店面积", "面积"]
+
+  - name: dws_orders
+    source: dws.dws_order_store_1d
+    description: Daily store-level order volume and fulfillment DWS summary table.
+    primary_key:
+      - dt
+      - store_id
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          kind: fact
+          layer: dws
+          default_time: dt
+          partition_key: dt
+          partition_format: "%Y%m%d"
+          allowed_grains:
+            - day
+            - month
+    fields:
+      - name: dt
+        expression:
+          sql: dt
+        datatype: String
+        description: Partition date string in YYYYMMDD format.
+        dimension:
+          is_time: true
+      - name: store_id
+        expression:
+          sql: store_id
+        datatype: String
+        description: Foreign key to dim_store.store_id.
+      - name: gross_sales
+        expression:
+          sql: gross_sales
+        datatype: Decimal
+        description: Gross order sales amount.
+      - name: order_cnt
+        expression:
+          sql: order_cnt
+        datatype: Integer
+        description: Total order attempts.
+      - name: fulfilled_cnt
+        expression:
+          sql: fulfilled_cnt
+        datatype: Integer
+        description: Orders fulfilled successfully.
+
+  - name: dws_shipments
+    source: dws.dws_shipment_store_1d
+    description: Sparse daily store-level shipment dispatch and delay incident DWS summary table.
+    primary_key:
+      - dt
+      - store_id
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          kind: fact
+          layer: dws
+          default_time: dt
+          partition_key: dt
+          partition_format: "%Y%m%d"
+          allowed_grains:
+            - day
+            - month
+    fields:
+      - name: dt
+        expression:
+          sql: dt
+        datatype: String
+        description: Partition date string in YYYYMMDD format.
+        dimension:
+          is_time: true
+      - name: store_id
+        expression:
+          sql: store_id
+        datatype: String
+        description: Foreign key to dim_store.store_id.
+      - name: dispatch_cnt
+        expression:
+          sql: dispatch_cnt
+        datatype: Integer
+        description: Number of shipment dispatches initiated.
+      - name: ontime_dispatch_cnt
+        expression:
+          sql: ontime_dispatch_cnt
+        datatype: Integer
+        description: Number of shipment dispatches completed on time.
+      - name: delay_incident_cnt
+        expression:
+          sql: delay_incident_cnt
+        datatype: Integer
+        description: Number of delay or fulfillment incidents recorded.
+      - name: downtime_min
+        expression:
+          sql: downtime_min
+        datatype: Decimal
+        description: Total warehouse downtime duration in minutes.
+
+  - name: ads_region_sales_1m
+    source: ads.ads_region_sales_1m
+    description: Monthly region-level pre-aggregated ADS fulfillment summary table.
+    primary_key:
+      - month_str
+      - region
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          kind: fact
+          layer: ads
+          default_time: month_str
+          partition_key: month_str
+          partition_format: "%Y-%m"
+          allowed_grains:
+            - month
+    fields:
+      - name: month_str
+        expression:
+          sql: month_str
+        datatype: String
+        description: Partition month string in YYYY-MM format.
+        dimension:
+          is_time: true
+      - name: region
+        expression:
+          sql: region
+        datatype: String
+        description: Geographic region (APAC, EMEA, AMER).
+        dimension:
+          is_time: false
+        ai_context:
+          synonyms: ["大区", "区域"]
+      - name: monthly_active_stores
+        expression:
+          sql: monthly_active_stores
+        datatype: Integer
+        description: Monthly distinct active store count (non-additive).
+      - name: ads_monthly_fulfillment_rate
+        expression:
+          sql: ads_monthly_fulfillment_rate
+        datatype: Decimal
+        description: Pre-computed monthly fulfillment rate per region (non-additive).
+
+relationships:
+  - name: dws_orders_to_dim_store
+    from: dws_orders
+    to: dim_store
+    from_columns:
+      - store_id
+    to_columns:
+      - store_id
+    cardinality: ManyToOne
+    description: Star join from daily orders DWS fact to store dimension.
+
+  - name: dws_shipments_to_dim_store
+    from: dws_shipments
+    to: dim_store
+    from_columns:
+      - store_id
+    to_columns:
+      - store_id
+    cardinality: ManyToOne
+    description: Star join from daily shipments DWS fact to store dimension.
+
+metrics:
+  - name: gross_sales
+    description: Total gross sales revenue across orders.
+    expression:
+      sql: SUM(gross_sales)
+    datatype: Decimal
+    ai_context:
+      synonyms: ["总销售额", "销售额", "GMV", "sales"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_orders
+          additivity: additive
+          unit: currency
+          guardrails:
+            - "Additive metric on dws_orders; safe to aggregate across any dimension or time grain."
+
+  - name: total_orders
+    description: Total order attempts placed across stores.
+    expression:
+      sql: SUM(order_cnt)
+    datatype: Integer
+    ai_context:
+      synonyms: ["订单数", "总订单量", "orders"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_orders
+          additivity: additive
+          unit: count
+          guardrails:
+            - "Additive metric on dws_orders; used as denominator for fulfillment_rate."
+
+  - name: fulfilled_orders
+    description: Total orders fulfilled successfully.
+    expression:
+      sql: SUM(fulfilled_cnt)
+    datatype: Integer
+    ai_context:
+      synonyms: ["履约订单数", "成功订单数"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_orders
+          additivity: additive
+          unit: count
+          guardrails:
+            - "Additive metric on dws_orders; used as numerator for fulfillment_rate."
+
+  - name: fulfillment_rate
+    description: Ratio of fulfilled orders to total order attempts.
+    expression:
+      sql: fulfilled_orders / total_orders
+    datatype: Decimal
+    ai_context:
+      synonyms: ["履约成功率", "成功率", "fulfillment success rate"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          requires:
+            - ratio_components
+          metric_type: derived
+          additivity: non_additive
+          unit: ratio
+          zero_division: "null"
+          ratio_components:
+            numerator: fulfilled_orders
+            denominator: total_orders
+          guardrails:
+            - "Non-additive derived ratio; always recomputed from fulfilled_orders / total_orders."
+            - "Returns NULL when total_orders is 0."
+            - "Supports symmetric Rate/Mix contribution decomposition."
+
+  - name: avg_order_value
+    description: Average gross sales per order attempt.
+    expression:
+      sql: gross_sales / total_orders
+    datatype: Decimal
+    ai_context:
+      synonyms: ["客单价", "平均订单金额", "AOV"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          requires:
+            - ratio_components
+          metric_type: derived
+          additivity: non_additive
+          unit: currency/order
+          zero_division: "null"
+          ratio_components:
+            numerator: gross_sales
+            denominator: total_orders
+          guardrails:
+            - "Non-additive derived ratio; returns NULL when total_orders is 0."
+
+  - name: dispatch_cnt
+    description: Total shipment dispatches initiated across stores.
+    expression:
+      sql: SUM(dispatch_cnt)
+    datatype: Integer
+    ai_context:
+      synonyms: ["发运次数", "配送任务数", "dispatches"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_shipments
+          additivity: additive
+          unit: count
+          guardrails:
+            - "Additive metric on sparse dws_shipments; missing store-days contribute 0."
+
+  - name: ontime_dispatch_cnt
+    description: Total shipment dispatches completed on time.
+    expression:
+      sql: SUM(ontime_dispatch_cnt)
+    datatype: Integer
+    ai_context:
+      synonyms: ["准时发运数", "准时配送数"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_shipments
+          additivity: additive
+          unit: count
+          guardrails:
+            - "Additive metric on sparse dws_shipments."
+
+  - name: delay_incident_cnt
+    description: Total shipment delay or fulfillment incident occurrences.
+    expression:
+      sql: SUM(delay_incident_cnt)
+    datatype: Integer
+    ai_context:
+      synonyms: ["延误异常数", "异常次数", "incidents"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_shipments
+          additivity: additive
+          unit: count
+          guardrails:
+            - "Additive metric on sparse dws_shipments."
+
+  - name: downtime_min
+    description: Total store warehouse downtime duration in minutes.
+    expression:
+      sql: SUM(downtime_min)
+    datatype: Decimal
+    ai_context:
+      synonyms: ["停机时长", "中断时长", "downtime"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          metric_type: base
+          root_dataset: dws_shipments
+          additivity: additive
+          unit: min
+          guardrails:
+            - "Additive metric on sparse dws_shipments."
+
+  - name: ontime_dispatch_rate
+    description: Ratio of on-time shipment dispatches to total dispatches.
+    expression:
+      sql: ontime_dispatch_cnt / dispatch_cnt
+    datatype: Decimal
+    ai_context:
+      synonyms: ["准时发运率", "准点率", "ontime_rate"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          requires:
+            - ratio_components
+          metric_type: derived
+          additivity: non_additive
+          unit: ratio
+          zero_division: "null"
+          ratio_components:
+            numerator: ontime_dispatch_cnt
+            denominator: dispatch_cnt
+          guardrails:
+            - "Non-additive derived ratio; returns NULL when dispatch_cnt is 0."
+
+  - name: incident_per_100_orders
+    description: Cross-domain delay incident rate per 100 orders.
+    expression:
+      sql: delay_incident_cnt * 100 / total_orders
+    datatype: Decimal
+    ai_context:
+      synonyms: ["百单异常率", "异常率", "百单延误数"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          requires:
+            - ratio_components
+          metric_type: derived
+          additivity: non_additive
+          unit: count/100_orders
+          zero_division: "null"
+          ratio_components:
+            numerator: delay_incident_cnt
+            denominator: total_orders
+            scale: 100.0
+          guardrails:
+            - "Cross-DWS derived metric spanning dws_shipments (delay_incident_cnt) and dws_orders (total_orders)."
+            - "Compiled via separate per-DWS CTEs joined with FULL OUTER JOIN to prevent fanout or row loss."
+
+  - name: monthly_active_stores
+    description: Monthly distinct active stores per region (ADS pre-aggregated).
+    expression:
+      sql: MAX(monthly_active_stores)
+    datatype: Integer
+    ai_context:
+      synonyms: ["月活门店数", "活跃店铺数", "active_stores"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          requires:
+            - additivity
+          metric_type: base
+          root_dataset: ads_region_sales_1m
+          additivity: non_additive
+          unit: count
+          guardrails:
+            - "Non-additive ADS metric at (month, region) grain only."
+            - "Cannot be summed across regions or across multiple months."
+
+  - name: ads_monthly_fulfillment_rate
+    description: Pre-computed monthly regional fulfillment rate from ADS mart.
+    expression:
+      sql: MAX(ads_monthly_fulfillment_rate)
+    datatype: Decimal
+    ai_context:
+      synonyms: ["ADS月度履约成功率", "大区月报履约率"]
+    nonportable_extensions:
+      - vendor_name: METRICKITE
+        data:
+          v: "1.0"
+          requires:
+            - additivity
+          metric_type: base
+          root_dataset: ads_region_sales_1m
+          additivity: non_additive
+          unit: ratio
+          guardrails:
+            - "Non-additive ADS pre-computed metric; only valid at time_grain='month' grouped by ads_region_sales_1m.region."
+            - "For rollup, arbitrary dates, or finer dimensions (city, channel), use fulfillment_rate from dws_orders."

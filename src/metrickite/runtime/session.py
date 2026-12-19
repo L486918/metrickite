@@ -1,0 +1,160 @@
+"""Local session management and Parquet + JSON lineage snapshot persistence."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+from typing import Any
+import uuid
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from metrickite.errors import ExecutionError
+from metrickite.runtime.executor import to_json_scalar
+
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _json_sanitize(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _json_sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_sanitize(v) for v in obj]
+    return to_json_scalar(obj)
+
+
+class SessionStore:
+    """Persist and cold-restore analysis frames as Parquet + metadata JSON."""
+
+    def __init__(self, base_dir: Path | str = Path(".metrickite/sessions")) -> None:
+        self.base_dir = Path(base_dir)
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def _validate_id(self, value: str, kind: str) -> str:
+        if not _SAFE_ID_RE.match(value):
+            raise ExecutionError(
+                code=f"INVALID_{kind.upper()}_ID",
+                message=f"Invalid {kind}_id '{value}'. Only [A-Za-z0-9_-] up to 64 chars allowed.",
+                received=value,
+                repair_hint=f"Provide a valid alphanumeric {kind}_id.",
+            )
+        return value
+
+    def _session_dir(self, session_id: str) -> Path:
+        self._validate_id(session_id, "session")
+        return self.base_dir / session_id
+
+    def create_session(self, session_id: str | None = None) -> str:
+        if session_id is None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            session_id = f"s_{stamp}_{uuid.uuid4().hex[:6]}"
+        s_dir = self._session_dir(session_id)
+        s_dir.mkdir(parents=True, exist_ok=True)
+        return session_id
+
+    def ensure_session(self, session_id: str | None = None) -> str:
+        if session_id is None:
+            return self.create_session()
+        s_dir = self._session_dir(session_id)
+        s_dir.mkdir(parents=True, exist_ok=True)
+        return session_id
+
+    def _next_frame_id(self, s_dir: Path) -> str:
+        max_num = 0
+        for meta_path in s_dir.glob("f_*.meta.json"):
+            stem = meta_path.name.removesuffix(".meta.json")
+            suffix = stem[2:]
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+        return f"f_{max_num + 1:03d}"
+
+    def save_frame(
+        self,
+        session_id: str,
+        df: pd.DataFrame,
+        *,
+        operation: str,
+        catalog_version: str,
+        query: dict[str, Any] | None = None,
+        compiled_sql: str | None = None,
+        parent_frame_ids: list[str] | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sid = self.ensure_session(session_id)
+        s_dir = self._session_dir(sid)
+        frame_id = self._next_frame_id(s_dir)
+
+        parquet_path = s_dir / f"{frame_id}.parquet"
+        meta_path = s_dir / f"{frame_id}.meta.json"
+
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        pq.write_table(table, parquet_path)
+
+        meta: dict[str, Any] = {
+            "frame_id": frame_id,
+            "session_id": sid,
+            "operation": operation,
+            "catalog_version": catalog_version,
+            "query": _json_sanitize(query or {}),
+            "compiled_sql": compiled_sql,
+            "parent_frame_ids": list(parent_frame_ids or []),
+            "summary": _json_sanitize(summary or {}),
+            "columns": [str(c) for c in df.columns],
+            "row_count": int(len(df)),
+            "parquet_path": str(parquet_path),
+            "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return meta
+
+    def load_frame(
+        self, session_id: str, frame_id: str
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        s_dir = self._session_dir(session_id)
+        if not s_dir.is_dir():
+            raise ExecutionError(
+                code="SESSION_NOT_FOUND",
+                message=f"Session '{session_id}' not found on disk.",
+                received=session_id,
+                repair_hint="Verify session_id or start a new query without session_id.",
+            )
+
+        self._validate_id(frame_id, "frame")
+        parquet_path = s_dir / f"{frame_id}.parquet"
+        meta_path = s_dir / f"{frame_id}.meta.json"
+        if not parquet_path.is_file() or not meta_path.is_file():
+            existing = [m["frame_id"] for m in self.list_frames(session_id)]
+            raise ExecutionError(
+                code="FRAME_NOT_FOUND",
+                message=f"Frame '{frame_id}' not found in session '{session_id}'.",
+                received=frame_id,
+                candidates=existing,
+                repair_hint="Call inspect_session(session_id) to list available frame_ids.",
+            )
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        df = pq.read_table(parquet_path).to_pandas()
+        return df, meta
+
+    def list_frames(self, session_id: str) -> list[dict[str, Any]]:
+        s_dir = self._session_dir(session_id)
+        if not s_dir.is_dir():
+            raise ExecutionError(
+                code="SESSION_NOT_FOUND",
+                message=f"Session '{session_id}' not found on disk.",
+                received=session_id,
+                repair_hint="Verify session_id or run a query first.",
+            )
+
+        frames: list[dict[str, Any]] = []
+        for meta_path in sorted(s_dir.glob("f_*.meta.json")):
+            frames.append(json.loads(meta_path.read_text(encoding="utf-8")))
+        frames.sort(key=lambda item: item["frame_id"])
+        return frames

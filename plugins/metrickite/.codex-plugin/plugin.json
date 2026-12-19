@@ -1,0 +1,13 @@
+{
+  "name": "metrickite",
+  "version": "0.3.0",
+  "description": "MetricKite (溯鸢) — Apache Ossie semantic layer, modeling workflow, and MCP server for Codex.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "MetricKite (溯鸢)",
+    "shortDescription": "Build and query Apache Ossie semantic models locally",
+    "category": "Data & Analytics",
+    "capabilities": ["Read", "Write"]
+  }
+}

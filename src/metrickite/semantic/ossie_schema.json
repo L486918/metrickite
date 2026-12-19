@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metrickite.io/schemas/ossie-v0.3.0.json",
+  "title": "Apache Ossie Semantic Model Schema (v0.3.0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "datasets"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "ai_context": {
+      "$ref": "#/$defs/ai_context"
+    },
+    "datasets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/dataset"
+      }
+    },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/relationship"
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/metric"
+      }
+    },
+    "nonportable_extensions": {
+      "$ref": "#/$defs/nonportable_extensions"
+    }
+  },
+  "$defs": {
+    "datatype": {
+      "type": "string",
+      "enum": [
+        "String",
+        "Integer",
+        "Decimal",
+        "Float",
+        "Boolean",
+        "Date",
+        "Time",
+        "DateTime",
+        "DateTimeTz",
+        "Opaque"
+      ]
+    },
+    "expression": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sql": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nonportable_dialects": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dialect", "expression"],
+            "properties": {
+              "dialect": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expression": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      },
+      "anyOf": [
+        { "required": ["sql"] },
+        { "required": ["nonportable_dialects"] }
+      ]
+    },
+    "ai_context": {
+      "anyOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "instructions": { "type": "string" },
+            "synonyms": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "examples": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      ]
+    },
+    "nonportable_extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["vendor_name", "data"],
+        "properties": {
+          "vendor_name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "data": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expression": {
+          "$ref": "#/$defs/expression"
+        },
+        "datatype": {
+          "$ref": "#/$defs/datatype"
+        },
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "dimension": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "is_time": {
+              "type": "boolean"
+            }
+          }
+        },
+        "ai_context": {
+          "$ref": "#/$defs/ai_context"
+        },
+        "nonportable_extensions": {
+          "$ref": "#/$defs/nonportable_extensions"
+        }
+      }
+    },
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "expression"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expression": {
+          "$ref": "#/$defs/expression"
+        },
+        "datatype": {
+          "$ref": "#/$defs/datatype"
+        },
+        "description": {
+          "type": "string"
+        },
+        "ai_context": {
+          "$ref": "#/$defs/ai_context"
+        },
+        "nonportable_extensions": {
+          "$ref": "#/$defs/nonportable_extensions"
+        }
+      }
+    },
+    "dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "source"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "primary_key": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "unique_keys": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/field"
+          }
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          }
+        },
+        "ai_context": {
+          "$ref": "#/$defs/ai_context"
+        },
+        "nonportable_extensions": {
+          "$ref": "#/$defs/nonportable_extensions"
+        }
+      }
+    },
+    "relationship": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "from", "to", "from_columns", "to_columns"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from": {
+          "type": "string",
+          "minLength": 1
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from_columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "to_columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "cardinality": {
+          "type": "string",
+          "enum": ["ManyToOne", "OneToOne", "OneToMany", "ManyToMany"]
+        },
+        "description": {
+          "type": "string"
+        },
+        "ai_context": {
+          "$ref": "#/$defs/ai_context"
+        },
+        "nonportable_extensions": {
+          "$ref": "#/$defs/nonportable_extensions"
+        }
+      }
+    }
+  }
+}
