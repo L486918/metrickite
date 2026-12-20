@@ -26,11 +26,13 @@ def test_mcp_closed_loop_investigation(
 
     async def _run() -> None:
         async with Client(mcp) as client:
-            # 1. Verify exact 9 MCP tools exposed
+            # Keep the analysis tools available alongside read-only source inspection.
             tools = await client.list_tools()
             tool_names = {t.name for t in tools}
             assert tool_names == {
                 "load_workspace",
+                "inspect_datasource",
+                "describe_table",
                 "search_metrics",
                 "describe_metric",
                 "validate_model",

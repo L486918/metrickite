@@ -11,6 +11,7 @@ from typing import Any, Sequence
 from fastmcp import FastMCP
 
 from metrickite.errors import SemanticEngineError
+from metrickite.mcp_server import inspection
 from metrickite.mcp_server.sop import render_analyst_sop
 from metrickite.runtime.engine import (
     AnalysisEngine,
@@ -136,6 +137,30 @@ def create_mcp_server(
         or "metrickite"
     )
     mcp = FastMCP(resolved_name)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def inspect_datasource(
+        data_path: str, offset: int = 0, limit: int = 50
+    ) -> dict[str, Any]:
+        """List physical tables, views or files and their loaded model coverage, even in standby.
+
+        Pass a local DuckDB, Parquet, CSV or JSON path or a directory of data files.
+        Follow next_offset for more tables (limit 1-100). Use tables[].name with describe_table.
+        """
+        return inspection.inspect_datasource(
+            data_path, offset, limit, catalog=state["catalog"], db_path=state["db_path"]
+        )
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def describe_table(
+        data_path: str, table: str, offset: int = 0, limit: int = 50
+    ) -> dict[str, Any]:
+        """Read one table's row count, candidate keys, grain and column statistics without sample values.
+
+        Use the logical name from inspect_datasource or an exact DuckDB schema.table.
+        Follow next_offset for more columns (limit 1-100). No model is required.
+        """
+        return inspection.describe_table(data_path, table, offset, limit)
 
     @mcp.tool()
     def load_workspace(
@@ -426,12 +451,9 @@ def create_mcp_server(
         engine: AnalysisEngine | None = state["engine"]
         if engine is not None:
             payload = engine.get_capabilities()
-            payload["loaded"] = True
-            return json.dumps(payload, ensure_ascii=False, indent=2)
-        return json.dumps(
-            {
+        else:
+            payload = {
                 "ok": True,
-                "loaded": False,
                 "engine": "metrickite",
                 "cn_name": METRICKITE_CN_NAME,
                 "vision": METRICKITE_VISION,
@@ -439,10 +461,10 @@ def create_mcp_server(
                 "ossie_spec_version": OSSIE_SPEC_VERSION,
                 "vendor_name": METRICKITE_VENDOR_NAME,
                 "supported_extension_keys": sorted(SUPPORTED_EXTENSION_KEYS),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+            }
+        payload["loaded"] = engine is not None
+        payload["datasource_tools"] = ["inspect_datasource", "describe_table"]
+        return json.dumps(payload, ensure_ascii=False, indent=2)
 
     return mcp
 

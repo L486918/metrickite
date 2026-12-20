@@ -6,7 +6,7 @@ import duckdb
 import pytest
 
 from metrickite import profile_datasource, scaffold_ossie_model
-from metrickite.errors import SemanticValidationError
+from metrickite.errors import ExecutionError, SemanticValidationError
 
 
 @pytest.mark.parametrize("pure", [True, False])
@@ -33,6 +33,31 @@ def test_scaffold_does_not_assign_a_role_by_table_size(tmp_path, pure):
     assert {ds["name"] for ds in draft["datasets"]} == {"dim_tier", "fact_orders"}
     deferred = [q["table"] for q in report["clarification_questions"] if q["category"] == "table_role"]
     assert deferred == ["mystery"]
+
+
+def test_one_table_profile_keeps_inventory_names_and_reads_only_the_requested_table(tmp_path):
+    db = tmp_path / "inventory.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""
+            CREATE SCHEMA west;
+            CREATE SCHEMA east;
+            CREATE TABLE west.events(event_id INTEGER PRIMARY KEY, amount DECIMAL(9, 2));
+            INSERT INTO west.events VALUES (1, 2.25), (2, 3.50);
+            CREATE TABLE east.events(id INTEGER);
+            CREATE VIEW unavailable AS SELECT error('must not scan this view') AS problem;
+        """)
+    for name in ("west.events", "west_events"):
+        profile = profile_datasource(db, table=name)
+        assert profile["profiling_stats"]["tables_profiled"] == 1
+        table, = profile["tables"]
+        assert (table["name"], table["source"], table["row_count"]) == ("west_events", "west.events", 2)
+        assert table["candidate_primary_keys"][0]["columns"] == ["event_id"]
+        assert not profile["candidate_relationships"]
+
+    with pytest.raises(ExecutionError) as exc:
+        profile_datasource(db, table="events")
+    assert exc.value.code == "DATASOURCE_TABLE_NOT_FOUND"
+    assert set(exc.value.candidates) == {"west_events", "east_events"}
 
 
 def _candidate(profile, source, column, target, key):

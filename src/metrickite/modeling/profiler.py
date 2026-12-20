@@ -14,7 +14,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
-from metrickite.errors import ExecutionError
+from metrickite.errors import ExecutionError, suggest_candidates
 from metrickite.modeling.adoption import assess_relationships
 from metrickite.modeling.fields import annotate_fields
 from metrickite.modeling.naming import NamingPatterns
@@ -1019,8 +1019,13 @@ def profile_datasource(
     top_enum_values: int = 10,
     sql_dir: str | Path | None = None,
     schemas: Sequence[str] | None = None,
+    table: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically inspect a DuckDB DB or Parquet/CSV/JSON path and discover PKs/FKs."""
+    """Profile a source, or inspect one table without scanning its neighbours.
+
+    Resolve names against the full inventory so a name shared across schemas
+    keeps its usual prefix. A one-table profile has no cross-table evidence.
+    """
     if type(sample_limit) is not int or sample_limit <= 0:
         raise ValueError("sample_limit must be a positive integer.")
     t_start = time.perf_counter()
@@ -1031,9 +1036,23 @@ def profile_datasource(
     exec_counter = [0]
     tables_out: list[dict[str, Any]] = []
     tables_by_name: dict[str, dict[str, Any]] = {}
-    specs_by_name: dict[str, _TableSpec] = {s.logical_name: s for s in specs}
-
     try:
+        if table is not None:
+            matches = [
+                spec for spec in specs
+                if table == spec.logical_name or (not spec.is_file and table == spec.source)
+            ]
+            if len(matches) != 1:
+                raise ExecutionError(
+                    "DATASOURCE_TABLE_NOT_FOUND",
+                    "The table name does not identify one dataset in this source.",
+                    received=table,
+                    candidates=suggest_candidates(table, (s.logical_name for s in specs)),
+                    repair_hint="Use a logical name from the inventory or a DuckDB schema.table name.",
+                )
+            specs = matches
+            declared_constraints = {s.logical_name: declared_constraints[s.logical_name] for s in specs}
+        specs_by_name = {s.logical_name: s for s in specs}
         for spec in specs:
             exec_counter[0] += 1
             desc_rows = conn.execute(f"DESCRIBE SELECT * FROM {spec.query_ref}").fetchall()
