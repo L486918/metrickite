@@ -11,7 +11,7 @@ from typing import Any, Sequence
 from fastmcp import FastMCP
 
 from metrickite.errors import SemanticEngineError
-from metrickite.mcp_server import inspection
+from metrickite.mcp_server import discovery, inspection
 from metrickite.mcp_server.sop import render_analyst_sop
 from metrickite.runtime.engine import (
     AnalysisEngine,
@@ -161,6 +161,9 @@ def create_mcp_server(
         Follow next_offset for more columns (limit 1-100). No model is required.
         """
         return inspection.describe_table(data_path, table, offset, limit)
+
+    for tool in discovery.TOOLS:
+        mcp.tool(annotations={"readOnlyHint": True})(tool)
 
     @mcp.tool()
     def load_workspace(
@@ -463,7 +466,9 @@ def create_mcp_server(
                 "supported_extension_keys": sorted(SUPPORTED_EXTENSION_KEYS),
             }
         payload["loaded"] = engine is not None
-        payload["datasource_tools"] = ["inspect_datasource", "describe_table"]
+        payload["datasource_tools"] = [
+            "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS),
+        ]
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
     return mcp

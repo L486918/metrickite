@@ -54,6 +54,7 @@ def render_analyst_sop(
             [
                 "- status: `standby`（尚未加载任何语义模型）",
                 "- 如需了解数据源，先用 `inspect_datasource(data_path)` 浏览表清单，再用 `describe_table(data_path, table)` 查看单表粒度和键证据。探查不会加载模型。",
+                "- 用 `suggest_table_roles`、`discover_relationships` 和 `suggest_metrics` 按表查看全库复核结果，按 `next_offset` 翻页。新候选可用 `verify_relationship` 按列配对检查。单独检查通过仍为 `proposed`，只有全库探查中的 `verified` 关系可进入草稿。",
                 "- next_step: 请先通过 `$metrickite-model` 运行 `metrickite profile <data_path>` 与 `metrickite scaffold <data_path> --output metrickite/model.yaml`，然后调用 `load_workspace(model_path=..., db_path=...)` 热加载语义模型。",
             ]
         )
