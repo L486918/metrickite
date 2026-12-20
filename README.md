@@ -82,6 +82,7 @@ metrickite mcp-config --model /path/to/model.yaml --db :memory:
 ```bash
 metrickite info
 metrickite profile <data_path> --output /tmp/profile.json
+metrickite verify-relationship <data_path> --from-table orders --from-columns store_id --to-table stores --to-columns id
 metrickite scaffold <data_path> --output metrickite/model.yaml
 metrickite validate metrickite/model.yaml
 metrickite explain --model metrickite/model.yaml --metrics <m1>,<m2> --dimensions <dim.col>

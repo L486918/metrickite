@@ -19,6 +19,7 @@ from metrickite.modeling import (
     profile_datasource,
     scaffold_ossie_model,
     scaffold_ossie_yaml,
+    verify_relationship,
 )
 from metrickite.runtime.engine import AnalysisEngine
 from metrickite.runtime.executor import DuckDBExecutor, QueryExecutor
@@ -63,4 +64,5 @@ __all__ = [
     "scaffold_ossie_model",
     "scaffold_ossie_yaml",
     "validate_ossie_schema",
+    "verify_relationship",
 ]

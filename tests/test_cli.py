@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -93,7 +94,6 @@ def test_create_mcp_server_ignores_legacy_env_vars(
 
 
 def test_cli_profile_scaffold_explain_and_query(
-    model_yaml_path: Path,
     warehouse_db: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -113,7 +113,9 @@ def test_cli_profile_scaffold_explain_and_query(
     assert scaf1_summary["ok"] is True
     assert scaf1_summary["strict_ossie"] is True
     assert cli.main(["validate", str(draft_superset)]) == 0
-    assert json.loads(capsys.readouterr().out)["ok"] is True
+    validated = json.loads(capsys.readouterr().out)
+    assert validated["ok"] is True and validated["strict_ossie"] is True
+    digest = hashlib.sha256(draft_superset.read_bytes()).digest()
 
     draft_pure = tmp_path / "draft_pure.yaml"
     rc_scaf2 = cli.main(
@@ -127,13 +129,14 @@ def test_cli_profile_scaffold_explain_and_query(
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
     # 3. metrickite explain
+    assert hashlib.sha256(draft_superset.read_bytes()).digest() == digest
     rc_exp = cli.main(
         [
             "explain",
             "--model",
-            str(model_yaml_path),
+            str(draft_superset),
             "--metrics",
-            "gross_sales",
+            "total_gross_sales",
             "--dimensions",
             "dim_store.region",
             "--start",
@@ -145,20 +148,22 @@ def test_cli_profile_scaffold_explain_and_query(
     assert rc_exp == 0
     exp_payload = json.loads(capsys.readouterr().out)
     assert exp_payload["ok"] is True
+    assert exp_payload["catalog_version"] == validated["catalog_version"]
     assert "dws.dws_order_store_1d" in exp_payload["compiled_sql"]
 
     # 4. metrickite query
+    assert hashlib.sha256(draft_superset.read_bytes()).digest() == digest
     rc_qry = cli.main(
         [
             "query",
             "--model",
-            str(model_yaml_path),
+            str(draft_superset),
             "--db",
             str(warehouse_db),
             "--sessions-dir",
             str(tmp_path / "cli_sessions"),
             "--metrics",
-            "gross_sales",
+            "total_gross_sales",
             "--dimensions",
             "dim_store.region",
             "--start",
@@ -170,5 +175,7 @@ def test_cli_profile_scaffold_explain_and_query(
     assert rc_qry == 0
     qry_payload = json.loads(capsys.readouterr().out)
     assert qry_payload["ok"] is True
+    assert qry_payload["catalog_version"] == validated["catalog_version"]
+    assert hashlib.sha256(draft_superset.read_bytes()).digest() == digest
     assert qry_payload["row_count"] >= 3
     assert any(r["dim_store.region"] == "APAC" for r in qry_payload["rows"])

@@ -9,6 +9,7 @@ __pycache__/
 dist/
 build/
 docs/
+project-notes/
 data/
 dbt/
 examples/

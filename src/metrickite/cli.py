@@ -12,7 +12,7 @@ from typing import Any, Sequence
 from metrickite import __version__
 from metrickite.errors import SemanticEngineError
 from metrickite.mcp_server.server import run_mcp_server
-from metrickite.modeling import profile_datasource, scaffold_ossie_yaml
+from metrickite.modeling import profile_datasource, scaffold_ossie_yaml, verify_relationship
 from metrickite.runtime.engine import AnalysisEngine, METRICKITE_CN_NAME, METRICKITE_VISION
 from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.session import SessionStore
@@ -145,6 +145,24 @@ def _cmd_profile(
         )
     else:
         _print_json(profile)
+    return 0
+
+
+def _cmd_verify_relationship(args: argparse.Namespace) -> int:
+    try:
+        # Keep empty components so a missing part of a composite key is an error.
+        result = verify_relationship(
+            args.path,
+            from_table=args.from_table,
+            from_columns=[c.strip() for c in args.from_columns.split(",")],
+            to_table=args.to_table,
+            to_columns=[c.strip() for c in args.to_columns.split(",")],
+            schemas=_parse_csv_arg(args.schemas),
+        )
+    except SemanticEngineError as exc:
+        _print_json({**exc.to_dict(), "verification_status": "pending", "adoption": "proposed"})
+        return 1
+    _print_json(result)
     return 0
 
 
@@ -321,6 +339,17 @@ def _build_parser() -> argparse.ArgumentParser:
     prof_parser.add_argument("--sample-limit", type=int, default=1000, help="Distinct key sample cap for containment.")
     prof_parser.add_argument("--output", help="Write full profile JSON to file and print summary.")
 
+    verify_parser = subparsers.add_parser(
+        "verify-relationship",
+        help="Check a relationship against all source and target keys, read-only.",
+    )
+    verify_parser.add_argument("path", help="Same DuckDB or file datasource as profile.")
+    verify_parser.add_argument("--from-table", required=True, help="Source table name from profile.")
+    verify_parser.add_argument("--from-columns", required=True, help="Ordered, comma-separated source keys.")
+    verify_parser.add_argument("--to-table", required=True, help="Target table name from profile.")
+    verify_parser.add_argument("--to-columns", required=True, help="Target keys in the same order.")
+    verify_parser.add_argument("--schemas", help="Optional comma-separated DuckDB schema names.")
+
     scaf_parser = subparsers.add_parser(
         "scaffold",
         help="Generate a strictly valid Apache Ossie v0.3.0 YAML draft from data profiling.",
@@ -386,6 +415,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sample_limit=args.sample_limit,
             output=args.output,
         )
+    if args.command == "verify-relationship":
+        return _cmd_verify_relationship(args)
     if args.command == "scaffold":
         return _cmd_scaffold(
             args.path,
