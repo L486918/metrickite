@@ -280,19 +280,19 @@ class QueryPlanner:
                         repair_hint="Use time_grain='total' or specify a valid time_dimension.",
                     )
 
-        # 5. Additivity / non-rollup guard
-        self._check_additivity_guard(requested_metrics, requested_dims, query, parsed_grain)
+        # 5. Guard the same base metrics we will aggregate, including dependencies
+        # of nested derived metrics even when their components are not requested.
+        base_metrics = tuple(dict.fromkeys(
+            base for name in requested_metrics for base in self.catalog.resolved_base_metrics[name]
+        ))
+        self._check_additivity_guard(base_metrics, requested_dims, query, parsed_grain)
 
         # 6. Bucket base metrics by root_dataset & bind unique multi-hop join paths
         bucket_metrics: dict[str, list[str]] = {}
-        for m_name in requested_metrics:
-            for base_name in self.catalog.resolved_base_metrics[m_name]:
-                base_metric = self.catalog.metrics[base_name]
-                root = base_metric.root_dataset
-                assert root is not None
-                bucket_list = bucket_metrics.setdefault(root, [])
-                if base_name not in bucket_list:
-                    bucket_list.append(base_name)
+        for base_name in base_metrics:
+            root = self.catalog.metrics[base_name].root_dataset
+            assert root is not None
+            bucket_metrics.setdefault(root, []).append(base_name)
 
         dim_specs = tuple(
             DimensionSpec(
@@ -304,21 +304,21 @@ class QueryPlanner:
             for cf in dim_fields
         )
 
-        target_datasets = dict.fromkeys(
-            [cf.dataset for cf in dim_fields] + [cf.dataset for _, cf in filter_fields]
-        )
+        target_fields: dict[str, set[str]] = {}
+        for field in dim_fields + [cf for _, cf in filter_fields]:
+            target_fields.setdefault(field.dataset, set()).add(field.qualified_name)
         # Only a qualified override can name a shared calendar. Local defaults
         # and unqualified overrides belong to their own root, never to a peer.
         for root, field in time_fields.items():
             if field is not None and field.dataset != root:
-                target_datasets[field.dataset] = None
+                target_fields.setdefault(field.dataset, set()).add(field.qualified_name)
         if query.explicit_paths:
             # A root-specific choice overrides the default only for that root.
             # Reject typos and defaults shadowed for every root, even on unique joins.
             pairs = {
                 f"{root}->{target}": target
                 for root in bucket_metrics
-                for target in target_datasets
+                for target in target_fields
                 if root != target
             }
             active_keys = {
@@ -350,7 +350,7 @@ class QueryPlanner:
 
             joins, alias_by_dataset = self._resolve_bucket_joins(
                 root_name=root_name,
-                target_datasets=target_datasets,
+                target_fields=target_fields,
                 explicit_paths=query.explicit_paths,
             )
 
@@ -540,7 +540,7 @@ class QueryPlanner:
 
     def _check_additivity_guard(
         self,
-        requested_metrics: tuple[str, ...],
+        base_metrics: tuple[str, ...],
         requested_dims: tuple[str, ...],
         query: MetricQuery,
         parsed_grain: ParsedTimeGrain,
@@ -548,9 +548,9 @@ class QueryPlanner:
         pinned_eq_fields = {flt.field for flt in query.filters if flt.op == "="}
         dim_or_pinned = set(requested_dims) | pinned_eq_fields
 
-        for m_name in requested_metrics:
+        for m_name in base_metrics:
             m = self.catalog.metrics[m_name]
-            if m.metric_type != "base" or m.additivity == "additive":
+            if m.additivity == "additive":
                 continue
 
             requires_time_guard = m.additivity == "semi_additive" or (
@@ -638,7 +638,7 @@ class QueryPlanner:
         self,
         *,
         root_name: str,
-        target_datasets: dict[str, None],
+        target_fields: dict[str, set[str]],
         explicit_paths: dict[str, list[str]],
     ) -> tuple[tuple[JoinStep, ...], dict[str, str]]:
         alias_by_dataset: dict[str, str] = {root_name: "base"}
@@ -646,7 +646,7 @@ class QueryPlanner:
         seen_rel_edges: dict[tuple[str, str], str] = {}
         dim_idx = 0
 
-        for target in target_datasets:
+        for target, fields in target_fields.items():
             if target == root_name:
                 continue
             paths = self.catalog.path_cache.get((root_name, target), ())
@@ -654,8 +654,8 @@ class QueryPlanner:
                 raise StructuredQueryError(
                     code="DIMENSION_UNREACHABLE",
                     message=(
-                        f"Target dataset '{target}' is not reachable from root dataset '{root_name}' "
-                        "along any valid relationship path."
+                        f"No valid relationship path from root dataset '{root_name}' to "
+                        f"'{target}' for {', '.join(sorted(fields))}."
                     ),
                     received=target,
                     candidates=list(self.catalog.dataset_reachable_dimensions.get(root_name, ())),
