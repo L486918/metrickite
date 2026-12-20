@@ -1,4 +1,4 @@
-"""Run with python -m benchmarks.automatic_modeling [--tpcds FILE] [--output REPORT]."""
+"""Run with python -m benchmarks.automatic_modeling [--tpcds FILE --include-daily] [--output REPORT]."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from time import perf_counter
 
 import duckdb
 from sqlglot import exp
+import yaml
 
 import metrickite
 from metrickite import cli, load_catalog, SessionStore
@@ -58,11 +59,19 @@ class CommandError(RuntimeError):
         }.get(result.get("code"), "unknown")
 
 
-class Trial:
-    """One temporary working directory and one immutable model per source."""
+def has_extensions(node):
+    if isinstance(node, dict):
+        return "nonportable_extensions" in node or any(map(has_extensions, node.values()))
+    return isinstance(node, list) and any(map(has_extensions, node))
 
-    def __init__(self, name):
+
+class Trial:
+    """One immutable model and an independent CLI log for each mode."""
+
+    def __init__(self, name, *, pure=False):
         self.name = name
+        self.pure = pure
+        self.path = Path("pure.yaml") if pure else MODEL
         self.sha = self.catalog_version = None
         self.log = []
         self.report = {
@@ -78,14 +87,14 @@ class Trial:
         start = perf_counter()
         try:
             if self.sha:
-                if not MODEL.is_file() or MODEL.is_symlink():
+                if not self.path.is_file() or self.path.is_symlink():
                     raise IntegrityError("Frozen draft missing or replaced")
-                record["model_sha256"] = digest(MODEL)
+                record["model_sha256"] = digest(self.path)
                 if record["model_sha256"] != self.sha:
                     raise IntegrityError("Draft changed before " + argv[0])
             with redirect_stdout(io.StringIO()) as stdout:
                 record["exit_code"] = cli.main(argv)
-            if self.sha and (not MODEL.is_file() or MODEL.is_symlink() or digest(MODEL) != self.sha):
+            if self.sha and (not self.path.is_file() or self.path.is_symlink() or digest(self.path) != self.sha):
                 raise IntegrityError("Draft changed during " + argv[0])
             result = json.loads(stdout.getvalue())
             for key in ("catalog_version", "compiled_sql", "session_id", "frame_id", "row_count", "truncated"):
@@ -123,6 +132,9 @@ class Trial:
         DB.chmod(0o400)
         self.report["source"] = source
         with duckdb.connect(str(DB), read_only=True) as conn:
+            source["physical_tables"] = [row[0] for row in conn.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE NOT internal ORDER BY table_name"
+            ).fetchall()]
             constraints = conn.execute("""
                 SELECT table_name, constraint_type, constraint_column_names
                 FROM duckdb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
@@ -133,21 +145,36 @@ class Trial:
         self.profile = self.command("profile", DB)
         self.report["profile"] = self.profile["profiling_stats"]
         self.report["clarifications_asked"] = len(self.profile.get("clarification_questions", []))
-        if MODEL.exists():
+        self.standard = Trial(self.name, pure=True)
+        self.report["pure_ossie"] = self.standard.report
+        try:
+            self.standard.freeze_model()
+        except Exception as exc:
+            self.standard.report["error"] = str(exc)
+        self.freeze_model()
+
+    def freeze_model(self):
+        path = self.path
+        if path.exists() or path.is_symlink():
             raise IntegrityError("Draft already exists before scaffold")
-        self.command("scaffold", DB, "--output", MODEL)
-        if MODEL.is_symlink() or not MODEL.is_file():
+        flags = ["--pure-ossie"] if self.pure else []
+        result = self.command("scaffold", DB, *flags, "--output", path)
+        if path.is_symlink() or not path.is_file():
             raise IntegrityError("Scaffold did not produce a regular file")
-        MODEL.chmod(0o400)
-        self.sha = digest(MODEL)
+        path.chmod(0o400)
+        self.sha = digest(path)
         self.report["model"] = {"sha256": self.sha}
-        validated = self.command("validate", MODEL)
+        validated = self.command("validate", path)
         self.report["model"].update(validated)
-        if not validated["strict_ossie"] or not validated["catalog_version"]:
+        if validated["strict_ossie"] is not True or not validated["catalog_version"]:
             raise IntegrityError("Strict validation missing")
+        extensions = has_extensions(yaml.safe_load(path.read_text(encoding="utf-8")))
+        if result.get("pure_ossie") is not self.pure or extensions == self.pure:
+            raise IntegrityError("Unexpected Ossie extension mode")
+        self.report["model"]["pure_ossie"] = self.pure
         self.catalog_version = validated["catalog_version"]
-        self.catalog = load_catalog(MODEL, strict_ossie=True)
-        if self.catalog.version_hash != self.catalog_version or digest(MODEL) != self.sha:
+        self.catalog = load_catalog(path, strict_ossie=True)
+        if self.catalog.version_hash != self.catalog_version or digest(path) != self.sha:
             raise IntegrityError("Frozen catalog mismatch")
 
     def metric(self, question):
@@ -230,6 +257,7 @@ class Trial:
         return outcome
 
     def evaluate(self):
+        from .p0 import audit_relationships
         from .references import REFERENCES
         from .scoring import check_sums, rate, score_relationships, score_roles
 
@@ -240,6 +268,19 @@ class Trial:
         report["relationships"] = edges
         report["table_roles"] = score_roles(ref, self.profile, self.catalog)
         report["aggregation"] = check_sums(self.catalog, self.keys)
+        pure = self.standard.report
+        if "error" not in pure:
+            if digest(self.standard.path) != self.standard.sha:
+                raise IntegrityError("Frozen pure Ossie draft changed")
+            catalog = self.standard.catalog
+            pure["aggregation"] = check_sums(catalog, self.keys)
+            pure["relationships"] = score_relationships(
+                ref, self.profile["candidate_relationships"], catalog.relationships.values()
+            )
+            if not pure["aggregation"]["unsafe_sums"] and not pure["relationships"]["incorrect_adoptions"]:
+                pure["status"] = "passed"
+        with duckdb.connect(str(DB), read_only=True) as conn:
+            audit_relationships(conn, ref, edges, pure.get("relationships"))
         by_root = {q.root: q for q in ref.questions}
         probes = [self.reachability(p, by_root[p.edge.source]) for p in ref.probes]
         report["dimensions"] = probes
@@ -251,6 +292,7 @@ class Trial:
         report["query_failures"] = sum(q["status"] != "passed" for q in queries)
         report["query_status"] = "failed" if report["query_failures"] else "passed"
         report["checks"] = {
+            "pure_ossie_checked": pure["status"] == "passed",
             "all_tables_profiled": {t["name"] for t in self.profile["tables"]} == set(ref.roles),
             "all_model_roles_correct": report["table_roles"]["accuracy"]["value"] == 1,
             "all_strict_candidates_found": all(t["strict_hit"] for t in edges["targets"]) if probes else None,
@@ -263,9 +305,11 @@ class Trial:
             report["status"] = "passed"
 
 
-def run(tpcds: Path | None = None) -> dict:
+def run(tpcds: Path | None = None, *, include_daily: bool = False) -> dict:
     external = tpcds.resolve() if tpcds else None
-    names = ["tpcds"] if external else DAILY
+    names = list(DAILY) if include_daily or not external else []
+    if external:
+        names.append("tpcds")
     trials = {name: Trial(name) for name in names}
     report = {
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -282,7 +326,7 @@ def run(tpcds: Path | None = None) -> dict:
             work.mkdir()
             with chdir(work):
                 try:
-                    trial.freeze(external)
+                    trial.freeze(external if name == "tpcds" else None)
                 except Exception as exc:
                     trial.report["error"] = str(exc)
         # No question, gold label or reference SQL is needed in the modeling phase.
@@ -294,28 +338,34 @@ def run(tpcds: Path | None = None) -> dict:
                     trial.evaluate()
                 except Exception as exc:
                     trial.report["error"] = str(exc)
+    from .p0 import summarize
+
+    report["p0"] = summarize(report["cases"])
     report["status"] = "passed" if all(t.report["status"] == "passed" for t in trials.values()) else "failed"
     return report
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tpcds", type=Path, help="Run only this external DuckDB snapshot")
+    parser.add_argument("--tpcds", type=Path, help="Run this external DuckDB snapshot alone by default")
+    parser.add_argument("--include-daily", action="store_true", help="Include daily cases alongside --tpcds")
     parser.add_argument("--output", type=Path, help="JSON report (defaults to stdout)")
     parser.add_argument("--check", action="store_true", help="Exit 1 if any case failed")
+    parser.add_argument("--check-p0", action="store_true", help="Require the complete daily + snapshot P0 suite")
     args = parser.parse_args(argv)
     if args.output and args.tpcds:
         if args.output.resolve() == args.tpcds.resolve() or (
             args.output.exists() and args.tpcds.exists() and args.output.samefile(args.tpcds)
         ):
             parser.error("Output must not overwrite the source database")
-    report = run(args.tpcds)
+    report = run(args.tpcds, include_daily=args.include_daily)
     payload = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
     if args.output:
         args.output.write_text(payload + "\n", encoding="utf-8")
     else:
         print(payload)
-    return int(args.check and report["status"] != "passed")
+    return int((args.check and report["status"] != "passed")
+               or (args.check_p0 and report["p0"]["status"] != "passed"))
 
 
 if __name__ == "__main__":

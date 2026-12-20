@@ -31,6 +31,17 @@ def model_edge(rel) -> Edge:
     return Edge(rel.from_dataset, rel.from_columns, rel.to_dataset, rel.to_columns)
 
 
+def _decision(matches: list[dict]) -> str:
+    if not matches:
+        return "missing"
+    values = {m["adoption"] for m in matches}
+    if not values <= {"verified", "proposed", "ambiguous", "rejected"}:
+        return "unevaluated"
+    if len(values) != 1 or len({m["role"] for m in matches}) != 1:
+        return "conflict"
+    return values.pop()
+
+
 def score_relationships(reference: Reference, candidates: list[dict], relationships) -> dict:
     """Model membership comes from the draft. Roles come only from matching candidate evidence."""
     expected = {p.edge.identity: p for p in reference.probes}
@@ -53,12 +64,14 @@ def score_relationships(reference: Reference, candidates: list[dict], relationsh
         names = row.get("name_evidence") or {}
         verification = row.get("verification") or {}
         evidence[edge.identity].append({
-            "status": row.get("status"), "adoption": row.get("adoption"),
+            **{k: row.get(k) for k in ("status", "confidence", "adoption", "supporting_evidence",
+                                       "counter_evidence", "next_step", "verification_status", "name_evidence")},
             "name_score": row.get("name_score"), "role": names.get("role") or None,
             "role_reported": "role" in names,
             "sample": {key: row.get(key) for key in (
                 "sample_limit", "sampled_distinct", "matched_distinct", "source_distinct",
                 "target_distinct", "sample_truncated", "reverse_coverage_kind",
+                "reverse_coverage", "reverse_coverage_denominator", "containment_denominator",
             )},
             "verification": verification or None,
         })
@@ -68,16 +81,16 @@ def score_relationships(reference: Reference, candidates: list[dict], relationsh
                 if "rejected" not in (e["adoption"], e["status"], (e["verification"] or {}).get("adoption"))]
 
     accepted = []
-    adopted_keys, correct_keys = set(), set()
+    adopted_names, correct_keys = defaultdict(list), set()
     for rel in relationships:
         edge = model_edge(rel)
         key = edge.identity
-        adopted_keys.add(key)
+        adopted_names[key].append(rel.name)
         # Ossie does not carry a portable relationship role. Conflicting
         # candidates cannot establish which role was adopted.
         roles = {e["role"] for e in evidence.get(key, [])}
         role = next(iter(roles)) if len(roles) == 1 else None
-        correct = key in expected and len(roles) <= 1 and role == expected[key].role
+        correct = key in expected and len(roles) == 1 and role == expected[key].role and bool(active(key))
         if correct:
             correct_keys.add(key)
         accepted.append({
@@ -85,28 +98,46 @@ def score_relationships(reference: Reference, candidates: list[dict], relationsh
             "verdict": "unevaluated" if not in_scope(edge) else "correct" if correct else "incorrect",
         })
 
+    def observed(edge):
+        key = edge.identity
+        rows = evidence.get(key, [])
+        decision = _decision(rows)
+        outcome = decision
+        if decision in ("verified", "proposed", "ambiguous"):
+            outcome = "adopted" if key in adopted_names else "pending"
+        return {
+            **asdict(edge), "candidates": rows, "decision": decision, "outcome": outcome,
+            "adopted": key in adopted_names, "model_relationships": adopted_names.get(key, []),
+        }
+
     targets = []
     for key, probe in expected.items():
         matches = active(key)
         targets.append({
-            **asdict(probe.edge), "expected_role": probe.role, "candidates": evidence.get(key, []),
+            **observed(probe.edge), "expected_role": probe.role,
             "key_hit": key in evidence, "strict_hit": any(e["role"] == probe.role for e in matches),
-            "adopted": key in adopted_keys, "strict_adopted": key in correct_keys,
-            "pending": bool(matches) and key not in adopted_keys,
+            "strict_adopted": key in correct_keys,
+            "pending": bool(matches) and key not in adopted_names,
         })
 
+    hazards = [{**observed(edge), "risk": risk, "expected_decision": decision}
+               for risk, edge, decision in reference.hazards]
     verdicts = Counter(a["verdict"] for a in accepted)
     required = [t for t in targets if t["expected_role"] is not None]
     return {
         "scope": "all" if reference.complete else "listed source keys in either direction",
         "complete_labels": reference.complete,
-        "targets": targets, "accepted": accepted,
+        "targets": targets, "accepted": accepted, "hazards": hazards,
+        "target_decisions": dict(Counter(t["decision"] for t in targets)),
+        "target_outcomes": dict(Counter(t["outcome"] for t in targets)),
+        "unevaluated_decisions": sum(t["decision"] == "unevaluated" for t in targets),
+        "rejected_targets": sum(t["decision"] == "rejected" for t in targets),
         "candidates": len(candidates),
         "candidate_statuses": dict(Counter(c.get("status", "unknown") for c in candidates)),
         "unevaluated_candidates": unevaluated, "unevaluated_adoptions": verdicts["unevaluated"],
         "adopted": len(accepted), "incorrect_adoptions": verdicts["incorrect"],
         "adopted_targets": sum(t["adopted"] for t in targets),
-        "pending_candidates": sum(len(active(k)) for k in evidence if k not in adopted_keys),
+        "pending_candidates": sum(len(active(k)) for k in evidence if k not in adopted_names),
         "pending_targets": sum(t["pending"] for t in targets),
         "candidate_key_recall": rate(sum(t["key_hit"] for t in targets), len(targets)),
         "candidate_recall": rate(sum(t["strict_hit"] for t in targets), len(targets)),
@@ -130,16 +161,25 @@ def score_roles(reference: Reference, profile, catalog) -> dict:
 
 def check_sums(catalog, declared_keys) -> dict:
     """Scope of the safety check is explicit, not an estimate of all bad metrics."""
+    keys = set(declared_keys)
+    for table, ds in getattr(catalog, "datasets", {}).items():
+        for group in (ds.primary_key, *ds.unique_keys):
+            keys.update((table, col) for col in group)
+    for rel in getattr(catalog, "relationships", {}).values():
+        keys.update((rel.from_dataset, col) for col in rel.from_columns)
+        keys.update((rel.to_dataset, col) for col in rel.to_columns)
+    keys = {(table, col.lower()) for table, col in keys}
     unsafe = {}
     for name, metric in catalog.metrics.items():
         for agg in metric.ast.find_all(exp.Sum):
             for col in agg.find_all(exp.Column):
-                if (metric.root_dataset, col.name) in declared_keys or re.search(
-                    r"(?:^|_)(?:id|uid|sk|pk|fk|key|year)$", col.name, re.I
+                table = col.table or metric.root_dataset
+                if (table, col.name.lower()) in keys or re.search(
+                    r"(?:^|_)(?:id|uid|sk|pk|fk|key|year|yr)$", col.name, re.I
                 ):
-                    unsafe[name] = f"{metric.root_dataset}.{col.name}"
+                    unsafe[name] = f"{table}.{col.name}"
     return {
-        "scope": "SUM over declared keys or id/uid/sk/pk/fk/key/year tokens at column end",
+        "scope": "SUM over declared/model/join keys or id/uid/sk/pk/fk/key/year/yr tokens at column end",
         "metrics": len(catalog.metrics), "unsafe_sums": unsafe,
         "unsafe_rate": rate(len(unsafe), len(catalog.metrics)),
     }

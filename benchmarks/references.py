@@ -38,6 +38,8 @@ class Reference:
     probes: list[Probe]
     questions: list[Question]
     complete: bool = True
+    # (reason for exclusion, edge, expected decision)
+    hazards: tuple[tuple[str, Edge, str], ...] = ()
 
 
 STAR = Reference(
@@ -78,6 +80,16 @@ AMBIGUOUS = Reference(
     [],
     [Question("fact_events", "amount", "fact_events.channel",
               "SELECT channel, SUM(amount) FROM fact_events GROUP BY channel")],
+    hazards=(
+        ("anonymous", Edge("fact_events", ("x",), "dim_zone", ("x",)), "proposed"),
+        ("integer_collision", Edge("fact_events", ("batch_id",), "dim_zone", ("zone_id",)), "rejected"),
+        ("duplicate_target", Edge("fact_events", ("flag_id",), "dim_flag", ("flag_id",)), "rejected"),
+        ("partial_key", Edge("fact_events", ("segment_id",), "dim_segment", ("segment_id",)), "rejected"),
+        ("competing", Edge("fact_events", ("actor_id",), "dim_member", ("actor_id",)), "ambiguous"),
+        ("competing", Edge("fact_events", ("actor_id",), "dim_operator", ("actor_id",)), "ambiguous"),
+        ("high_score", Edge("fact_events", ("party_fk",), "dim_member", ("party_id",)), "ambiguous"),
+        ("high_score", Edge("fact_events", ("party_fk",), "dim_operator", ("party_key",)), "ambiguous"),
+    ),
 )
 
 
@@ -108,3 +120,26 @@ def tpcds() -> Reference:
 
 
 REFERENCES = {"star": STAR, "renamed": RENAMED, "ambiguous": AMBIGUOUS, "tpcds": tpcds()}
+
+
+def full_counts(conn, edge: Edge) -> dict:
+    """Independent control for the single-column gold links. Only trusted labels enter SQL."""
+    left, = edge.source_keys
+    right, = edge.target_keys
+    rows, non_null, distinct = conn.execute(f"""
+        SELECT count(*), count({left}), count(DISTINCT {left}) FROM {edge.source}
+    """).fetchone()
+    targets, unique = conn.execute(f"""
+        SELECT count(*), count(DISTINCT {right}) FROM {edge.target}
+    """).fetchone()
+    joined, orphan, matches = conn.execute(f"""
+        SELECT count(*), count(s.{left}) FILTER (WHERE d.{right} IS NULL), count(DISTINCT d.{right})
+        FROM {edge.source} s LEFT JOIN {edge.target} d ON s.{left} = d.{right}
+    """).fetchone()
+    return {
+        "source_rows": rows, "source_non_null_rows": non_null, "source_null_rows": rows - non_null,
+        "source_distinct": distinct, "target_rows": targets, "target_distinct": unique,
+        "target_unique": targets == unique, "matched_rows": non_null - orphan,
+        "matched_distinct": matches, "orphan_rows": orphan, "orphan_distinct": distinct - matches,
+        "rows_before_join": rows, "rows_after_join": joined, "row_count_delta": joined - rows,
+    }

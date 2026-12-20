@@ -21,6 +21,7 @@ def test_daily_cli_report(tmp_path):
     assert benchmark.main(["--output", str(output), "--check"]) == 0
     report = json.loads(output.read_text())
     assert report["status"] == "passed"
+    assert report["p0"]["status"] == "incomplete" and report["p0"]["missing_cases"] == ["tpcds"]
     assert report["mode"] == "engine_only" and report["versions"]["engine_sha256"]
     star = report["cases"]["star"]
     assert star["status"] == "passed", star
@@ -85,6 +86,9 @@ def test_legacy_keys_do_not_supply_missing_sold_roles():
     assert legacy["candidate_recall"]["numerator"] == 3  # only the unqualified item links
     assert legacy["required_role_recall"]["numerator"] == 0
     assert legacy["pending_targets"] == 6 and legacy["adopted_targets"] == 0
+    # Preserve the old open-key count, without assigning decisions to a legacy engine.
+    assert legacy["target_outcomes"] == legacy["target_decisions"] == {"unevaluated": 6}
+    assert legacy["unevaluated_decisions"] == 6
     assert legacy["adoption_precision"]["status"] == "not_evaluable"
     assert all(not t["candidates"][0]["role_reported"] for t in legacy["targets"])
 
@@ -183,6 +187,8 @@ def test_external_snapshot_is_read_only_and_report_survives_wrong_schema(tmp_pat
     assert report["status"] == "failed" and case["query_failures"] == 3
     assert case["relationships"]["candidate_recall"]["denominator"] == 6
     assert case["table_roles"]["accuracy"]["denominator"] == 24
+    assert report["p0"]["checks"]["tpcds"]["A1_physical_tables"] == "failed"
+    assert report["p0"]["checks"]["tpcds"]["A1_candidates"] == "failed"
     with pytest.raises(SystemExit):
         benchmark.main(["--tpcds", str(source), "--output", str(source)])
     assert benchmark.digest(source) == before
