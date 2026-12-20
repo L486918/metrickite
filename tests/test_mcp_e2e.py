@@ -37,6 +37,8 @@ def test_mcp_closed_loop_investigation(
                 "discover_relationships",
                 "verify_relationship",
                 "suggest_metrics",
+                "audit_model",
+                "reconcile_metric",
                 "search_metrics",
                 "describe_metric",
                 "validate_model",

@@ -18,6 +18,8 @@ METRICKITE_ANALYST_SOP = """# MetricKite (溯鸢) — Analyst Skill SOP
      - `allowed_grains` / `min_grain` 与 `time_policy_modes`（如 `none` 表示无时间快照表，勿传日期区间；预计算宽表禁止非法跨层上卷）；
      - `reachable_dimensions`（严格使用返回的 `<dataset>.<field>` 合法维度名）与 `guardrails`。
    - 如需起草或校验新语义模型，调用 `validate_model(raw_yaml, strict_ossie=True)` 校验是否严格符合 Apache Ossie v0.3.0 与 `METRICKITE` 扩展规范。
+   - 验收前用 `load_workspace` 严格加载冻结模型和快照。将 CLI 范围与独立导出作为对象传给 `audit_model(scope, baseline)`。逐项查看 `checks` 和 `next_step`，只有同版本同范围的 `scopes[].accepted` 为真才可交付。缺基准时先从 `query_plan` 取得参数。
+   - `reconcile_metric(scope, baseline)` 只判断数值与排序。基准 SQL 仅供核对。按 `session_id` 和 `frame_id` 追溯语义查询。差异摘要和预览不能替代 CLI 完整帧。口径或路径待确认时先说明影响，勿自行换指标或删减范围。
 
 2. **探索数据变化（Explore）：遵循标准漏斗排查工作流**
    - **Preview（可选干跑 `explain_query`）**：执行大表或复杂跨表多跳查询前，可先用 `explain_query` 预览编译 SQL 与 Join 路径。

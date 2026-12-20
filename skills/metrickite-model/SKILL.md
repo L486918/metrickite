@@ -126,7 +126,7 @@ PY
 
 ## 5. 热加载、检索和验收
 
-在同一 MCP 会话调用 `load_workspace(model_path=候选绝对路径, db_path=DB, strict_ossie=true)`，核对 `ok` 和 `catalog_version` 与 validate 一致。逐个调用 `search_metrics(query=中文同义词)`，确认目标名及同义词确实命中。用 `describe_metric(metric_name=目标名)` 查描述、公式、过滤、`root_datasets`、`resolved_base_metrics`、`reachable_dimensions` 和日期约束，结合模型 `datasets[].source` 回溯物理来源。多个匹配要消歧，版本变化要重查。MCP 只验证调用契约，缺工具时如实标明未检查。
+在同一 MCP 会话调用 `load_workspace(model_path=候选绝对路径, db_path=SOURCE, sessions_dir=本轮独立会话目录, strict_ossie=true)`，核对 `ok` 和 `catalog_version` 与 validate 一致。文件源在这里传实际文件或目录，`:memory:` 无法核对快照。逐个调用 `search_metrics(query=中文同义词)`，确认目标名及同义词确实命中。用 `describe_metric(metric_name=目标名)` 查描述、公式、过滤、`root_datasets`、`resolved_base_metrics`、`reachable_dimensions` 和日期约束，结合模型 `datasets[].source` 回溯物理来源。多个匹配要消歧，版本变化要重查。MCP 只验证调用契约，缺工具时如实标明未检查。
 
 用 CLI 核对数值。把同一 `scope.json` 分别交给草稿和候选。每次将 `MODEL` 指向对应的冻结文件，`LABEL` 分别取 `draft` 和 `candidate`。按每个范围设置逗号分隔的指标和维度、时间字段、起止日期与路径 JSON。下列 Bash 片段用于有期间和分组的范围，无对应要求时删去成对参数。需排序时另加 `--order-by`，按未舍入值排序并指定并列规则。
 
@@ -202,3 +202,11 @@ metrickite audit --model "$RUN/candidate.yaml" --scope "$RUN/review.json" \
 ```
 
 核对报告的版本和每个范围的 `reconciliation` 检查，追溯 `evidence.cases` 里的差异、完整帧和会话。缺组、多组、重复键、排名、数值或版本不符时列出影响和下一步。独立对账成功仍要核对同一范围的 `scopes[].accepted`。仅将明确为 `true` 的范围列为已验收，未决清单照常保留。
+
+### 宿主按需调用 MCP
+
+读 `metrickite://capabilities` 的 `loaded`、`catalog_version`、`audit_tools` 和 `audit_limits`。用已加载的冻结工作区，只提交授权在当前会话传输的 JSON 对象。禁止把路径、临时 SQL 或已有报告当成范围或独立基准。
+
+- 只检查要求时，把 `scope.json` 解析为对象传给 `audit_model(scope=对象)`。查 `scopes[].checks` 中的 `query_plan` 和待复核项。缺少独立导出时对账仍为 `not_checked`。
+- 已有本节的 `review.json` 和 `baseline.json` 时，将两者解析为 `scope` 和 `baseline`。需要业务结论就调用 `audit_model(scope=scope, baseline=baseline)`。只查数字和排序可调用 `reconcile_metric(scope=scope, baseline=baseline)`。每次带基准的调用都会尝试重新执行语义查询并保存帧，基准里的 SQL 仅用于检查。`passed` 只说明对账是否通过。
+- 查看 `code`、`next_step` 和各 case 的 `difference_counts`。组号仅在同一 case 有效。用 `inspect_session(session_id, frame_id)` 核查语义执行来源和 SQL。`differences_truncated` 表示差异摘要省略了明细，`frame_complete=false` 则阻断对账。超出传输限制或要核对全部分组时使用 CLI，不能裁剪基准。MCP 无需重跑整套 CLI 数值验收。

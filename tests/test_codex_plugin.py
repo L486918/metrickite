@@ -43,6 +43,8 @@ def test_codex_plugin_manifests_and_skill_sync() -> None:
         src_skill = (ROOT_DIR / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
         pkg_skill = (plugin_root / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
         assert src_skill == pkg_skill
+        for term in ("audit_tools", "audit_model", "reconcile_metric", "scopes[].accepted", "frame_id"):
+            assert term in pkg_skill
 
     install_doc = ROOT_DIR / "agent-install.md"
     assert install_doc.is_file()

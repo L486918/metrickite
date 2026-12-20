@@ -14,6 +14,7 @@ description: >
 0. **会话就绪检查（Standby Mode 热加载）**
    - 若工具返回 `NO_MODEL_LOADED`，按用户指定的模型和数据源调用 `load_workspace(model_path=..., db_path=..., strict_ossie=true)`。缺少模型或口径时转入 `$metrickite-model`。自动发现的文件也要核对 `catalog_version` 和数据版本，禁止套用插件示例或其他项目的模型。
    - 检查本轮 `audit` 的同名范围、指标、分组与日期角色，只有 `scopes[].accepted` 为 `true` 才能标为已验收。未决范围单列。确认记录、连接或热加载成功都不能替代验收。建模验收的数值核对走 CLI 的 `explain`、`query` 和 `frame`，不能用预览或临时 SQL 补齐缺失结果。
+   - 宿主需要复核时，先读 `metrickite://capabilities` 的 `audit_tools`。用 `audit_model(scope=范围对象)` 看计划和阻断项。仅在获准传输独立导出时按建模 Skill 传入 `baseline` 对象，核对 `catalog_version`、`data_version` 和各项 `next_step`。`reconcile_metric(scope, baseline)` 的 `passed` 只判断对账。按 case 的 `session_id`、`frame_id` 追溯执行，差异摘要省略分组值，完整差异查 CLI。常规分析无需重跑验收。
 
 1. **理解业务指标（Understand）：先查目录确认口径与手册，再查询**
    - 分析开始前，必须先调用 `search_metrics` 发现候选指标，阅读返回中的模型级 `ai_context` 与 `playbook`（如果当前语义模型配置了领域排查手册）。

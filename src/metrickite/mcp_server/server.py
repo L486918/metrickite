@@ -11,8 +11,9 @@ from typing import Any, Sequence
 from fastmcp import FastMCP
 
 from metrickite.errors import SemanticEngineError
-from metrickite.mcp_server import discovery, inspection
+from metrickite.mcp_server import acceptance, discovery, inspection
 from metrickite.mcp_server.sop import render_analyst_sop
+from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.runtime.engine import (
     AnalysisEngine,
     METRICKITE_CN_NAME,
@@ -98,16 +99,34 @@ def create_mcp_server(
         *,
         strict_ossie: bool = False,
     ) -> CompiledSemanticCatalog:
-        loaded_catalog = load_catalog(target_model, strict_ossie=strict_ossie)
-        executor = DuckDBExecutor(target_db)
-        store = SessionStore(target_sessions)
-        state["catalog"] = loaded_catalog
-        state["engine"] = AnalysisEngine(
-            catalog=loaded_catalog, executor=executor, session_store=store
+        nonlocal state
+        # Keep compatibility-only models usable for analysis, but never give
+        # them a business decision that the strict CLI would not issue.
+        strict_error = None
+        try:
+            loaded_catalog = load_catalog(target_model, strict_ossie=True)
+        except SemanticEngineError as exc:
+            if strict_ossie:
+                raise
+            loaded_catalog = load_catalog(target_model, strict_ossie=False)
+            strict_error = exc.code
+
+        # For a file inventory the model references the files directly. The
+        # audit still needs the actual snapshot path for coverage and versioning.
+        files = isinstance(target_db, Path) and (
+            target_db.is_dir() or target_db.suffix.lower() in _SUPPORTED_FILE_SUFFIXES
         )
-        state["model_path"] = str(target_model)
-        state["db_path"] = str(target_db)
-        state["sessions_dir"] = target_sessions
+        executor = DuckDBExecutor(None if files else target_db)
+        store = SessionStore(target_sessions)
+        # Publish a single workspace snapshot even if another tool is mid-call.
+        state = {
+            "catalog": loaded_catalog,
+            "engine": AnalysisEngine(catalog=loaded_catalog, executor=executor, session_store=store),
+            "model_path": str(target_model),
+            "db_path": str(target_db),
+            "sessions_dir": target_sessions,
+            "strict_error": strict_error,
+        }
         return loaded_catalog
 
     def _normalize_db(raw: str | Path | None) -> Path | str:
@@ -172,7 +191,9 @@ def create_mcp_server(
         sessions_dir: str | None = None,
         strict_ossie: bool = False,
     ) -> dict[str, Any]:
-        """Load or hot-reload an Apache Ossie YAML semantic model and database into the current MCP session."""
+        """Hot-load an Ossie model. For audits use strict_ossie=true and db_path set to
+        the DuckDB snapshot, local data file or data directory. :memory: has no audit inventory.
+        """
         target_db: Path | str
         if db_path is not None and db_path.strip():
             target_db = ":memory:" if db_path.strip() == ":memory:" else Path(db_path)
@@ -191,6 +212,12 @@ def create_mcp_server(
             )
         except SemanticEngineError as exc:
             return exc.to_dict()
+        except (OSError, ValueError):
+            return {
+                "ok": False, "code": "WORKSPACE_LOAD_FAILED",
+                "message": "Could not read the model or open the session directory.",
+                "repair_hint": "Check model_path, sessions_dir and their permissions.",
+            }
 
         return {
             "ok": True,
@@ -202,6 +229,46 @@ def create_mcp_server(
             "metric_count": len(loaded_catalog.metrics),
             "relationship_count": len(loaded_catalog.relationships),
         }
+
+    def _audit(
+        scope: dict[str, Any] | None, baseline: dict[str, Any] | None, *, numeric_only: bool,
+    ) -> dict[str, Any]:
+        workspace = state
+        if workspace["catalog"] is None:
+            return {**_no_model_error(), "status": "not_checked"}
+        return acceptance.run(
+            workspace["catalog"], scope, baseline, db=workspace["db_path"],
+            sessions_dir=workspace["sessions_dir"], strict_error=workspace["strict_error"],
+            numeric_only=numeric_only,
+        )
+
+    @mcp.tool(annotations={"destructiveHint": False})
+    def audit_model(
+        scope: dict[str, Any] | None = None, baseline: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Audit the loaded workspace. Pass CLI JSON objects, never paths.
+
+        scope = {"scopes":[{"name":"sales","metrics":["amount"],"dimension_combinations":[["orders.city"]],
+        "reconciliation":{"precision":{"amount":"money"}}}]}. Optional search_terms, time_roles
+        and explicit_paths follow the CLI. Without baseline, read query_plan.evidence for each
+        query, time_role and expected_columns. With baseline (see reconcile_metric), save new
+        semantic frames. Check scopes[].accepted and checks[].next_step, not just ok.
+        """
+        return _audit(scope, baseline, numeric_only=False)
+
+    @mcp.tool(annotations={"destructiveHint": False})
+    def reconcile_metric(
+        scope: dict[str, Any] | None = None, baseline: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compare fresh semantic frames for audit_model's scope to an independent export.
+
+        Pass baseline as an object with source="independent_sql", catalog_version, data_version,
+        cases=[{scope, time_role, query, sql, row_count, rows}]. Use one complete case per plan.
+        SQL is evidence only. Inspect status, passed, scopes and cases (bounded differences).
+        Use inspect_session with each session_id and frame_id for lineage. Only audit_model
+        decides business acceptance. Missing evidence never passes.
+        """
+        return _audit(scope, baseline, numeric_only=True)
 
     @mcp.tool()
     def search_metrics(
@@ -469,6 +536,8 @@ def create_mcp_server(
         payload["datasource_tools"] = [
             "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS),
         ]
+        payload["audit_tools"] = ["audit_model", "reconcile_metric"]
+        payload["audit_limits"] = acceptance.LIMITS
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
     return mcp
