@@ -135,7 +135,7 @@ class SqlBuilder:
                 join_type="LEFT",
             )
 
-        # WHERE: partition pruning + user filters
+        # WHERE: time range (including local partition pruning) + user filters
         where_parts: list[exp.Expression] = list(
             self._partition_predicates(sq, plan.time_range)
         )
@@ -401,10 +401,10 @@ def _resolve_sq_time_expr(
 ) -> exp.Expression:
     if sq.time_field_ast is not None:
         return _qualify_field_ast(
-            sq.time_field_ast, "base", parenthesize_complex=parenthesize_complex
+            sq.time_field_ast, sq.time_table_alias, parenthesize_complex=parenthesize_complex
         )
     assert sq.time_column is not None
-    return exp.column(sq.time_column, table="base")
+    return exp.column(sq.time_column, table=sq.time_table_alias)
 
 
 def _source_to_table(source: str) -> exp.Table:

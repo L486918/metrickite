@@ -74,6 +74,7 @@ class SubQueryPlan:
     time_field_ast: exp.Expression | None
     time_column_type: str | None
     partition_format: str | None
+    time_table_alias: str = "base"
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,10 @@ class CompiledQueryPlan:
 
 def _safe_cte_col(qualified_name: str) -> str:
     return qualified_name.replace(".", "__")
+
+
+def _is_calendar_time(field: CompiledField) -> bool:
+    return field.is_time and field.data_type in ("date", "timestamp")
 
 
 def _to_datetime(val: date | datetime) -> datetime:
@@ -185,13 +190,12 @@ class QueryPlanner:
                 )
 
         involved_roots = self._ordered_roots(requested_metrics)
-        root_time_meta: dict[str, tuple[str | None, exp.Expression | None, str | None, str | None]] = {}
+        time_fields: dict[str, CompiledField | None] = {}
 
         for root_name in involved_roots:
             ds = self.catalog.datasets[root_name]
-            time_col, time_ast, time_col_type, part_fmt = self._resolve_root_time_column(
-                ds, query.time_dimension
-            )
+            time_field = self._resolve_time_field(ds, query.time_dimension)
+            time_fields[root_name] = time_field
 
             if query.time_range is None:
                 if ds.time_policy_mode == "required":
@@ -231,14 +235,8 @@ class QueryPlanner:
                         )
 
             if parsed_grain.kind != "total":
-                if not is_grain_allowed(
-                    parsed_grain,
-                    allowed_grains=ds.allowed_grains,
-                    min_grain=ds.min_grain,
-                ):
-                    allowed_list = list(
-                        effective_allowed_calendar_grains(ds.allowed_grains, ds.min_grain)
-                    )
+                allowed_list = self._grain_alternatives(ds, time_field, parsed_grain)
+                if allowed_list is not None:
                     first_metric = next(
                         (
                             m
@@ -256,7 +254,7 @@ class QueryPlanner:
                             f"Use one of allowed grains {allowed_list} for '{root_name}'"
                         )
                     else:
-                        hint_parts.append(f"Use time_grain='total' for timeless dataset '{root_name}'")
+                        hint_parts.append(f"Use time_grain='total' for '{root_name}'")
                     if alt_candidates:
                         hint_parts.append(
                             f"or switch to finer-grain metrics such as {alt_candidates[:3]}"
@@ -272,7 +270,7 @@ class QueryPlanner:
                         candidates=alt_candidates,
                         repair_hint="; ".join(hint_parts) + ".",
                     )
-                if time_col is None or time_ast is None:
+                if time_field is None:
                     raise StructuredQueryError(
                         code="MISSING_TIME_COLUMN",
                         message=(
@@ -281,8 +279,6 @@ class QueryPlanner:
                         ),
                         repair_hint="Use time_grain='total' or specify a valid time_dimension.",
                     )
-
-            root_time_meta[root_name] = (time_col, time_ast, time_col_type, part_fmt)
 
         # 5. Additivity / non-rollup guard
         self._check_additivity_guard(requested_metrics, requested_dims, query, parsed_grain)
@@ -311,6 +307,11 @@ class QueryPlanner:
         target_datasets = dict.fromkeys(
             [cf.dataset for cf in dim_fields] + [cf.dataset for _, cf in filter_fields]
         )
+        # Only a qualified override can name a shared calendar. Local defaults
+        # and unqualified overrides belong to their own root, never to a peer.
+        for root, field in time_fields.items():
+            if field is not None and field.dataset != root:
+                target_datasets[field.dataset] = None
         if query.explicit_paths:
             # A root-specific choice overrides the default only for that root.
             # Reject typos and defaults shadowed for every root, even on unique joins.
@@ -340,7 +341,12 @@ class QueryPlanner:
         for idx, (root_name, base_names) in enumerate(bucket_metrics.items()):
             bucket_alias = f"cte_{idx}"
             root_ds = self.catalog.datasets[root_name]
-            t_col, t_ast, t_type, p_fmt = root_time_meta[root_name]
+            time_field = time_fields[root_name]
+            time_ds = self.catalog.datasets[time_field.dataset] if time_field else root_ds
+            is_partition = time_field is not None and time_field.name == time_ds.partition_key
+            time_type = time_field.data_type if time_field else None
+            if time_field is not None and (is_partition or query.time_dimension is None):
+                time_type = time_ds.time_column_type or time_type
 
             joins, alias_by_dataset = self._resolve_bucket_joins(
                 root_name=root_name,
@@ -381,10 +387,11 @@ class QueryPlanner:
                     joins=joins,
                     dimensions=resolved_dims,
                     filters=resolved_filters,
-                    time_column=t_col,
-                    time_field_ast=t_ast,
-                    time_column_type=t_type,
-                    partition_format=p_fmt,
+                    time_column=time_field.expression if time_field else None,
+                    time_field_ast=time_field.ast if time_field else None,
+                    time_column_type=time_type,
+                    partition_format=time_ds.partition_format if is_partition else None,
+                    time_table_alias=alias_by_dataset[time_ds.name],
                 )
             )
 
@@ -431,55 +438,60 @@ class QueryPlanner:
             expected_columns=tuple(expected_cols),
         )
 
-    def _resolve_root_time_column(
+    def _resolve_time_field(
         self, ds: CompiledDataset, override_time_dim: str | None
-    ) -> tuple[str | None, exp.Expression | None, str | None, str | None]:
+    ) -> CompiledField | None:
         if override_time_dim is None:
             col_name = ds.partition_key or ds.default_time
-            if col_name is None:
-                return None, None, None, None
-            col_field = ds.fields.get(col_name)
-            inferred_type = ds.time_column_type or (col_field.data_type if col_field else None)
-            part_fmt = ds.partition_format if col_name == ds.partition_key else None
-            phys_expr = col_field.expression if col_field is not None else col_name
-            phys_ast = col_field.ast if col_field is not None else exp.column(col_name)
-            return phys_expr, phys_ast, inferred_type, part_fmt
+            return ds.fields[col_name] if col_name is not None else None
 
         if "." in override_time_dim:
-            ds_part, col_part = override_time_dim.split(".", 1)
-            if ds_part != ds.name:
-                raise StructuredQueryError(
-                    code="INVALID_TIME_DIMENSION",
-                    message=(
-                        f"time_dimension '{override_time_dim}' does not belong to "
-                        f"root dataset '{ds.name}'."
-                    ),
-                    expected=f"{ds.name}.<time_field>",
-                    received=override_time_dim,
-                    repair_hint=f"Specify a date/timestamp column on '{ds.name}'.",
-                )
+            cf = self.catalog.fields.get(override_time_dim)
         else:
-            col_part = override_time_dim
+            cf = ds.fields.get(override_time_dim)
 
-        cf = ds.fields.get(col_part)
-        if cf is None:
-            time_candidates = [
-                f.qualified_name
-                for f in ds.fields.values()
-                if f.data_type in ("date", "timestamp", "datetime", "string")
+        if cf is not None and (cf.dataset == ds.name or _is_calendar_time(cf)):
+            return cf
+
+        raise StructuredQueryError(
+            code="INVALID_TIME_DIMENSION",
+            message=f"Unknown or invalid time_dimension '{override_time_dim}' for '{ds.name}'.",
+            received=override_time_dim,
+            candidates=[
+                f.qualified_name for f in self.catalog.fields.values()
+                if (f.dataset == ds.name and (f.is_time or f.name == ds.partition_key))
+                or (_is_calendar_time(f) and (ds.name, f.dataset) in self.catalog.path_cache)
+            ],
+            repair_hint="Choose a local time field or a reachable '<dataset>.<date_or_timestamp>'.",
+        )
+
+    def _grain_alternatives(
+        self, root: CompiledDataset, field: CompiledField | None, requested: ParsedTimeGrain
+    ) -> list[str] | None:
+        """Return None when supported, otherwise the compatible grains for the error hint."""
+        limits = [(root.allowed_grains, root.min_grain)]
+        if field is not None and field.dataset != root.name:
+            # Facts with only foreign keys have no local grain. An explicit
+            # calendar supplies its precision without overriding declared limits.
+            limits = [
+                (ds.allowed_grains, ds.min_grain)
+                for ds in (root, self.catalog.datasets[field.dataset])
+                if ds.allowed_grains or ds.min_grain
             ]
-            raise StructuredQueryError(
-                code="INVALID_TIME_DIMENSION",
-                message=f"time_dimension '{override_time_dim}' not found on dataset '{ds.name}'.",
-                received=override_time_dim,
-                candidates=time_candidates,
-                repair_hint=f"Choose a valid date/timestamp field on '{ds.name}'.",
+            limits.append(((), "day" if field.data_type == "date" else "second"))
+
+        def supported(grain: ParsedTimeGrain) -> bool:
+            return all(
+                is_grain_allowed(grain, allowed_grains=allowed, min_grain=minimum)
+                for allowed, minimum in limits
             )
 
-        is_part_col = ds.partition_key == cf.name
-        part_fmt = ds.partition_format if is_part_col else None
-        inferred_type = ds.time_column_type if is_part_col and ds.time_column_type else cf.data_type
-        return cf.expression, cf.ast, inferred_type, part_fmt
+        if supported(requested):
+            return None
+        # Explicit lists may include intervals absent from the calendar hierarchy.
+        choices = next((allowed for allowed, _ in limits if allowed), ())
+        choices = choices or effective_allowed_calendar_grains(*limits[0])
+        return [g for g in choices if supported(parse_time_grain(g))]
 
     def _common_reachable_dimensions(self, metric_names: tuple[str, ...]) -> list[str]:
         if not metric_names:
