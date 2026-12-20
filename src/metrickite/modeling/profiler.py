@@ -16,6 +16,7 @@ from sqlglot.errors import ParseError
 
 from metrickite.errors import ExecutionError
 from metrickite.modeling.adoption import assess_relationships
+from metrickite.modeling.fields import annotate_fields
 from metrickite.modeling.naming import NamingPatterns
 from metrickite.modeling.roles import infer_table_roles
 from metrickite.runtime.executor import df_to_json_records, to_json_scalar
@@ -1258,6 +1259,7 @@ def profile_datasource(
                 "source": spec.source,
                 "row_count": row_count,
                 "candidate_primary_keys": cand_pks,
+                "declared_constraints": declared_constraints[spec.logical_name],
                 "columns": columns_out,
                 "sample_rows": sample_rows,
             }
@@ -1276,6 +1278,8 @@ def profile_datasource(
     finally:
         conn.close()
 
+    # Metric suggestions use the resolved table roles and key evidence.
+    field_report = annotate_fields(tables_out, candidate_relationships)
     clarification_questions = _build_clarification_questions(tables_out, candidate_relationships)
     elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
 
@@ -1287,6 +1291,7 @@ def profile_datasource(
         "source_type": source_type,
         "tables": tables_out,
         "candidate_relationships": candidate_relationships,
+        **field_report,
         "clarification_questions": clarification_questions,
         "profiling_stats": {
             "sample_limit": sample_limit,
@@ -1295,6 +1300,8 @@ def profile_datasource(
             "elapsed_ms": elapsed_ms,
             "tables_profiled": len(tables_out),
             "columns_profiled": sum(len(t["columns"]) for t in tables_out),
+            "metric_candidate_count": len(field_report["metric_candidates"]),
+            "pending_metric_count": len(field_report["pending_metrics"]),
             "recommended_relationships": recommended_cnt,
             "ambiguous_relationships": ambiguous_cnt,
             "adoption_counts": {

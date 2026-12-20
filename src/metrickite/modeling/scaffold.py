@@ -13,6 +13,7 @@ import yaml
 
 from metrickite.errors import SemanticValidationError
 from metrickite.modeling.adoption import assess_relationships
+from metrickite.modeling.fields import annotate_fields
 from metrickite.semantic.ossie_validator import (
     METRICKITE_EXT_VERSION,
     METRICKITE_VENDOR_NAME,
@@ -150,31 +151,20 @@ def scaffold_ossie_model(
         }
         ossie_relationships.append(rel_obj)
 
-    # Identify duplicate base metric names across fact tables so every metric name is globally unique
-    fact_tables = [t for t in tables if dataset_kinds[t["name"]] == "fact"]
-    measure_cols_per_fact: dict[str, list[dict[str, Any]]] = {}
-    base_name_counts: dict[str, int] = {}
-    for tbl in fact_tables:
-        pk_cols = set(tbl["candidate_primary_keys"][0]["columns"]) if tbl.get("candidate_primary_keys") else set()
-        fk_cols = {r["from_column"] for r in chosen_rels if r["from_table"] == tbl["name"]}
-        measures: list[dict[str, Any]] = []
-        for col in tbl["columns"]:
-            if (
-                col["ossie_datatype"] in ("Integer", "Decimal", "Float")
-                and not col.get("is_key_like")
-                and not col.get("is_time_candidate")
-                and col["name"] not in pk_cols
-                and col["name"] not in fk_cols
-            ):
-                measures.append(col)
-                m_base = (
-                    col["name"]
-                    if col.get("suspected_non_additive")
-                    else f"total_{col['name']}"
-                )
-                base_name_counts[m_base] = base_name_counts.get(m_base, 0) + 1
-        measure_cols_per_fact[tbl["name"]] = measures
-
+    # Recompute from raw evidence even for legacy profiles. Keep any annotations
+    # in the caller's report intact and never trust an edited aggregation proposal.
+    tables = [
+        {**t, "columns": [c.copy() for c in t["columns"]]}
+        for t in tables
+    ]
+    annotate_fields(tables, reviewed)
+    measure_cols_per_fact = {
+        t["name"]: [c for c in t["columns"] if c["default_aggregation"] == "SUM"]
+        for t in tables if dataset_kinds[t["name"]] == "fact"
+    }
+    base_name_counts = Counter(
+        f"total_{c['name']}" for columns in measure_cols_per_fact.values() for c in columns
+    )
     duplicate_bases = {k for k, cnt in base_name_counts.items() if cnt > 1}
     used_metric_names: set[str] = set()
     root_metrics: list[dict[str, Any]] = []
@@ -189,6 +179,11 @@ def scaffold_ossie_model(
 
         # Primary key & unique keys
         cand_pks = tbl.get("candidate_primary_keys") or []
+        if kind == "fact":
+            # Observed uniqueness alone cannot turn an integer quantity into
+            # a fact key. Declared keys always win in the field classifier.
+            measures = {c["name"] for c in measure_cols_per_fact[t_name]}
+            cand_pks = [key for key in cand_pks if measures.isdisjoint(key["columns"])]
         pk_cols: list[str] = list(cand_pks[0]["columns"]) if cand_pks else []
         unique_keys: list[list[str]] = [list(pk["columns"]) for pk in cand_pks[1:]]
 
@@ -253,87 +248,36 @@ def scaffold_ossie_model(
         # Starter metrics on fact datasets
         if kind == "fact":
             ds_metrics: list[dict[str, Any]] = []
-            for m_col in measure_cols_per_fact.get(t_name, []):
+            for m_col in measure_cols_per_fact[t_name]:
                 c_name = m_col["name"]
                 sql_ident = _safe_sql_ident(c_name)
-                is_non_add = bool(m_col.get("suspected_non_additive"))
-                raw_base = c_name if is_non_add else f"total_{c_name}"
-                m_name = _pick_metric_name(raw_base, t_name, used_metric_names, duplicate_bases)
-
-                if pure_ossie:
-                    expr = f"AVG({sql_ident})" if is_non_add else f"SUM({sql_ident})"
-                    dt = "Float" if is_non_add else m_col["ossie_datatype"]
-                    m_obj: dict[str, Any] = {
-                        "name": m_name,
-                        "expression": {"sql": expr},
-                        "datatype": dt,
-                        "description": (
-                            f"Starter average over {t_name}.{c_name} (suspected non-additive)."
-                            if is_non_add
-                            else f"Starter sum of {t_name}.{c_name}."
-                        ),
-                    }
-                    ds_metrics.append(m_obj)
-                else:
-                    m_obj = {
-                        "name": m_name,
+                ds_metrics.append(
+                    {
+                        "name": _pick_metric_name(f"total_{c_name}", t_name, used_metric_names, duplicate_bases),
                         "expression": {"sql": f"SUM({sql_ident})"},
                         "datatype": m_col["ossie_datatype"],
-                        "description": (
-                            f"Pre-aggregated/non-additive metric from {t_name}.{c_name}."
-                            if is_non_add
-                            else f"Total {c_name} from {t_name}."
-                        ),
-                        "nonportable_extensions": _mk_ext(
-                            {
-                                "metric_type": "base",
-                                "root_dataset": t_name,
-                                "additivity": "non_additive" if is_non_add else "additive",
-                                **(
-                                    {
-                                        "guardrails": [
-                                            f"Suspected non-additive column '{c_name}'; keep native primary-key grain and avoid rollup."
-                                        ]
-                                    }
-                                    if is_non_add
-                                    else {}
-                                ),
-                            },
-                            requires=["additivity"] if is_non_add else None,
-                        ),
+                        "description": f"Total {c_name} from {t_name}.",
                     }
-                    root_metrics.append(m_obj)
+                )
 
             # Always provide row count metric per fact table so every fact has >= 1 metric
             cnt_name = _pick_metric_name(f"{t_name}_row_cnt", t_name, used_metric_names, set())
+            ds_metrics.append(
+                {
+                    "name": cnt_name,
+                    "expression": {"sql": "COUNT(*)"},
+                    "datatype": "Integer",
+                    "description": f"Row count of {t_name}.",
+                }
+            )
             if pure_ossie:
-                ds_metrics.append(
-                    {
-                        "name": cnt_name,
-                        "expression": {"sql": "COUNT(*)"},
-                        "datatype": "Integer",
-                        "description": f"Row count of {t_name}.",
-                    }
-                )
-            else:
-                root_metrics.append(
-                    {
-                        "name": cnt_name,
-                        "expression": {"sql": "COUNT(*)"},
-                        "datatype": "Integer",
-                        "description": f"Row count of {t_name}.",
-                        "nonportable_extensions": _mk_ext(
-                            {
-                                "metric_type": "base",
-                                "root_dataset": t_name,
-                                "additivity": "additive",
-                            }
-                        ),
-                    }
-                )
-
-            if pure_ossie and ds_metrics:
                 ds_obj["metrics"] = ds_metrics
+            else:
+                for metric in ds_metrics:
+                    metric["nonportable_extensions"] = _mk_ext(
+                        {"metric_type": "base", "root_dataset": t_name, "additivity": "additive"}
+                    )
+                root_metrics.extend(ds_metrics)
 
         ossie_datasets.append(ds_obj)
 
