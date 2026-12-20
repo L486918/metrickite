@@ -103,6 +103,7 @@ metrickite verify-relationship "$SOURCE" \
 - 需要补边时，`changes.relationships` 仅追加含 `name`、`from`、`from_columns`、`to`、`to_columns`、`cardinality` 和 `description` 的完整 Ossie 对象，描述写明语义消歧依据。重放会用 `--source` 复核新增边。需要改表角色或移除错误边时停止该范围，保留草稿和证据，先修正上游建模。
 - 一个范围对应一组指标、维度组合和日期选择。多期间或多角色分范围记录，范围名唯一。日期角色与限定字段成对出现，期间用 `[start_date, end_date)`，不能只在名称里写期间。无期间可省略两端，无时间角色时省略四项。无分组或无歧义可分别省略 `dimensions` 或 `explicit_paths`。有歧义时按每个 `根->目标` 填写有序关系名列表。
 - 没有未决项用 `pending: []`。全部未决时只保存记录并汇报草稿，暂不重放。不能在确认记录里自填验收状态。不要将样本、评测答案或基准写入模型。
+- 下例默认由用户确认。宿主独立作出选择时给重放命令加 `--actor host_agent`，检查报告中的 `actor`，不要把宿主的判断写成用户答复。
 
 ```bash
 "$MK_PYTHON" -m metrickite.confirmation --draft "$RUN/draft.yaml" \

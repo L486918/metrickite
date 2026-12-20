@@ -26,6 +26,7 @@ from metrickite import (
 
 _Text = Annotated[str, Field(min_length=1)]
 _Node = dict[str, Any]
+_DECISION_LABELS = {"human": "用户确认口径（候选）", "host_agent": "宿主 Agent 选择口径（候选）"}
 
 
 class _Input(BaseModel):
@@ -81,7 +82,7 @@ def _append_context(node: _Node, note: str) -> None:
     node["ai_context"] = {**context, "instructions": instructions}
 
 
-def _apply_changes(model: _Node, record: _Record) -> None:
+def _apply_changes(model: _Node, record: _Record, actor: str) -> None:
     # Preserve the location of existing dataset-local (pure Ossie) metrics.
     metrics = {
         metric["name"]: metric
@@ -114,7 +115,7 @@ def _apply_changes(model: _Node, record: _Record) -> None:
             raise ValueError("Supply time_dimension and time_role together.")
         if (scope.start_date or scope.end_date) and not scope.time_role:
             raise ValueError("A date range needs an explicit time_role and time_dimension.")
-        note = "用户确认口径（候选） " + json.dumps(
+        note = _DECISION_LABELS[actor] + " " + json.dumps(
             scope.model_dump(exclude_none=True), ensure_ascii=False, sort_keys=True
         )
         _append_context(model, note)
@@ -202,9 +203,11 @@ def _check_scopes(engine: AnalysisEngine, record: _Record) -> list[_Node]:
 
 
 def replay_confirmation(
-    draft: Path, record: Path, output: Path, *, source: Path | None = None,
+    draft: Path, record: Path, output: Path, *, source: Path | None = None, actor: str = "human",
 ) -> _Node:
     """Apply named metric replacements and verified additions to a new candidate file."""
+    if actor not in _DECISION_LABELS:
+        raise ValueError(f"Unknown decision actor: {actor}")
     raw = draft.read_bytes()
     decisions = json.loads(record.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
     json.dumps(decisions, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -213,7 +216,7 @@ def replay_confirmation(
         raise ValueError("draft_sha256 mismatch. Review decisions against the original draft.")
     load_catalog_from_yaml(raw, strict_ossie=True)
     model = yaml.safe_load(raw)
-    _apply_changes(model, request)
+    _apply_changes(model, request, actor)
     candidate = yaml.safe_dump(model, allow_unicode=True, sort_keys=False).encode("utf-8")
     catalog = load_catalog_from_yaml(candidate, strict_ossie=True)
     with TemporaryDirectory(prefix="metrickite_confirmation_") as tmp:
@@ -223,7 +226,7 @@ def replay_confirmation(
     with output.open("xb") as stream:
         stream.write(candidate)
     return {
-        "ok": True, "stage": "candidate", "strict_ossie": True,
+        "ok": True, "stage": "candidate", "strict_ossie": True, "actor": actor,
         "draft_sha256": request.draft_sha256,
         "candidate_sha256": hashlib.sha256(candidate).hexdigest(),
         "catalog_version": catalog.version_hash,
@@ -238,9 +241,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--record", type=Path, required=True, help="Host/user decision JSON.")
     parser.add_argument("--output", type=Path, required=True, help="New candidate YAML. Must not exist.")
     parser.add_argument("--source", type=Path, help="Original datasource, required for new relationships.")
+    parser.add_argument("--actor", choices=tuple(_DECISION_LABELS), default="human",
+                        help="Who chose these definitions. Use host_agent for autonomous decisions.")
     args = parser.parse_args(argv)
     try:
-        result = replay_confirmation(args.draft, args.record, args.output, source=args.source)
+        result = replay_confirmation(args.draft, args.record, args.output, source=args.source, actor=args.actor)
     except SemanticEngineError as exc:
         result = exc.to_dict()
     except (OSError, ValueError, yaml.YAMLError) as exc:

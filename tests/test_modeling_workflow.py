@@ -178,6 +178,24 @@ async def check_reload(work, candidate, version, scope):
         assert "完工日" in detail["ai_context"]["instructions"]
 
 
+def test_replay_attributes_only_new_decisions_to_the_host(work, tmp_path):
+    record = tmp_path / "decisions.json"
+    choice = decisions(work)
+    previous = "用户确认口径（候选） 既有说明，原样保留"
+    choice["changes"]["metrics"][0]["ai_context"]["instructions"] = previous
+    record.write_text(json.dumps(choice, ensure_ascii=False), encoding="utf-8")
+    output = tmp_path / "agent.yaml"
+    result = run("--source", work / "jobs.duckdb", "--draft", work / "draft.yaml", "--record", record,
+                 "--actor", "host_agent", "--output", output, command=confirmation.main)
+    assert result["actor"] == "host_agent"
+    assert hashlib.sha256(output.read_bytes()).hexdigest() == result["candidate_sha256"]
+    model = yaml.safe_load(output.read_bytes())
+    name = choice["changes"]["metrics"][0]["name"]
+    item = next(m for m in model["metrics"] if m["name"] == name)
+    assert item["ai_context"]["instructions"].startswith(previous + "\n宿主 Agent 选择口径（候选） ")
+    assert "宿主 Agent 选择口径（候选）" in model["ai_context"]["instructions"]
+
+
 def test_replay_and_check_complete_groups(work, tmp_path):
     db, draft = work / "jobs.duckdb", work / "draft.yaml"
     original = draft.read_bytes()
@@ -186,6 +204,8 @@ def test_replay_and_check_complete_groups(work, tmp_path):
     choice = decisions(work)
     record.write_text(json.dumps(choice, ensure_ascii=False), encoding="utf-8")
     result = replay(work, record, candidate)
+    assert result["actor"] == "human"
+    assert "用户确认口径（候选）" in yaml.safe_load(candidate.read_bytes())["ai_context"]["instructions"]
     assert result["stage"] == "candidate" and "accepted" not in result
     assert result["pending"] == choice["pending"]
     assert result["relationship_checks"]["workshop_location"]["verification_status"] == "passed"
