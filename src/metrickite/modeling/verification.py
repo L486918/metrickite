@@ -104,6 +104,10 @@ def verify_key_data(
         status = "failed"
 
     return {
+        "from_table": source.logical_name,
+        "from_columns": list(from_columns),
+        "to_table": target.logical_name,
+        "to_columns": list(to_columns),
         "verification_status": status,
         "adoption": adoption,
         "reasons": reasons,
@@ -215,9 +219,5 @@ def verify_relationship(
     return {
         "ok": True,
         "source_type": source_type,
-        "from_table": source.logical_name,
-        "from_columns": list(from_columns),
-        "to_table": target.logical_name,
-        "to_columns": list(to_columns),
         **result,
     }

@@ -9,7 +9,7 @@ import duckdb
 import pytest
 
 from metrickite import cli
-from metrickite.modeling import profile_datasource, verify_relationship
+from metrickite.modeling import profile_datasource, scaffold_ossie_model, verify_relationship
 
 
 def _check(capsys, path, source, source_keys, target, target_keys, *, rc=0):
@@ -151,7 +151,12 @@ def test_rare_duplicate_does_not_round_to_unique(capsys, tmp_path: Path):
     assert result["match_rate"] == 1 and result["row_count_delta"] == 0
     assert result["adoption"] == "rejected"
     report = profile_datasource(db)
-    assert not any(edge["to_table"] == "dim_product" for edge in report["candidate_relationships"])
+    edge = _edge(report, "product_id", "dim_product")
+    assert edge["adoption"] == "rejected"
+    assert "duplicate_target_key" in edge["counter_evidence"]
+    assert edge["verification"]["target_duplicate_rows"] == 1
+    assert edge["verification"]["target_unique"] is False
+    assert not scaffold_ossie_model(report, min_rel_confidence=0).get("relationships")
 
 
 def test_sample_cannot_promote_a_poor_full_match(tmp_path: Path):

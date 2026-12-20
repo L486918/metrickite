@@ -10,7 +10,7 @@ import tempfile
 from typing import Any, Sequence
 
 from metrickite import __version__
-from metrickite.errors import SemanticEngineError
+from metrickite.errors import SemanticEngineError, StructuredQueryError
 from metrickite.mcp_server.server import run_mcp_server
 from metrickite.modeling import profile_datasource, scaffold_ossie_yaml, verify_relationship
 from metrickite.runtime.engine import AnalysisEngine, METRICKITE_CN_NAME, METRICKITE_VISION
@@ -54,6 +54,58 @@ def _parse_filters_arg(raw: str | None) -> list[dict[str, Any]] | None:
     if not isinstance(parsed, list):
         raise ValueError("--filters must be a JSON array of filter objects.")
     return parsed
+
+
+def _unique_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _parse_query_json(
+    option: str, values: list[str] | None
+) -> dict[str, list[str]] | list[dict[str, Any]] | None:
+    if values is None:
+        return None
+    try:
+        if len(values) != 1:
+            raise ValueError("Combine all entries into one JSON value instead of repeating the option.")
+        value = json.loads(values[0], object_pairs_hook=_unique_json_keys)
+        # Diagnostics echo rejected input. Reject non-finite numbers and lone
+        # surrogates before they can break JSON output on stdout.
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if option == "--explicit-paths":
+            if not isinstance(value, dict) or any(
+                not isinstance(path, list) or not all(isinstance(step, str) for step in path)
+                for path in value.values()
+            ):
+                raise ValueError("Expected a JSON object mapping datasets to arrays of relationship names.")
+        elif not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise ValueError("Expected a JSON array of order clauses.")
+        return value
+    except (ValueError, RecursionError) as exc:
+        raise StructuredQueryError(
+            code="CLI_ARGUMENT_ERROR",
+            message=f"Invalid {option}: {exc}",
+            repair_hint=(
+                'Use {"dataset":["relationship"]} or {"root->dataset":["relationship"]}.'
+                if option == "--explicit-paths"
+                else 'Use [{"field":"metric","direction":"desc"}].'
+            ),
+        ) from exc
+
+
+def _parse_limit(raw: str) -> int:
+    try:
+        limit = int(raw)
+    except ValueError as exc:
+        raise ValueError("--limit must be an integer between 1 and 10000.") from exc
+    if not 1 <= limit <= 10000:
+        raise ValueError("--limit must be between 1 and 10000.")
+    return limit
 
 
 def _cmd_info() -> int:
@@ -211,59 +263,39 @@ def _cmd_scaffold(
     return 0
 
 
-def _cmd_explain_or_query(
-    *,
-    is_query: bool,
-    model_path: str,
-    db_path: str,
-    metrics_raw: str,
-    dimensions_raw: str | None,
-    start_date: str | None,
-    end_date: str | None,
-    time_grain: str,
-    time_dimension: str | None,
-    filters_raw: str | None,
-    sessions_dir: str | None,
-    limit: int,
-) -> int:
+def _cmd_explain_or_query(args: argparse.Namespace) -> int:
     try:
-        catalog = load_catalog(Path(model_path))
-        metrics = _parse_csv_arg(metrics_raw) or []
-        dimensions = _parse_csv_arg(dimensions_raw)
-        filters = _parse_filters_arg(filters_raw)
+        metrics = _parse_csv_arg(args.metrics)
+        if not metrics:
+            raise ValueError("--metrics must include at least one metric.")
+        params: dict[str, Any] = {
+            "metrics": metrics,
+            "dimensions": _parse_csv_arg(args.dimensions),
+            "start_date": args.start_date,
+            "end_date": args.end_date,
+            "time_grain": args.time_grain,
+            "time_dimension": args.time_dimension,
+            "filters": _parse_filters_arg(args.filters),
+            "explicit_paths": _parse_query_json("--explicit-paths", args.explicit_paths),
+            "order_by": _parse_query_json("--order-by", args.order_by),
+            "limit": _parse_limit(args.limit),
+        }
+        catalog = load_catalog(Path(args.model))
     except SemanticEngineError as exc:
         _print_json(exc.to_dict())
         return 1
-    except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         _print_json({"ok": False, "code": "CLI_ARGUMENT_ERROR", "message": str(exc)})
         return 1
 
-    if is_query:
-        store = SessionStore(sessions_dir or ".metrickite/sessions")
-        engine = AnalysisEngine(catalog, DuckDBExecutor(db_path), store)
-        result = engine.query_metrics(
-            metrics=metrics,
-            dimensions=dimensions,
-            start_date=start_date,
-            end_date=end_date,
-            time_grain=time_grain,
-            time_dimension=time_dimension,
-            filters=filters,
-            limit=limit,
-        )
+    if args.command == "query":
+        store = SessionStore(args.sessions_dir or ".metrickite/sessions")
+        engine = AnalysisEngine(catalog, DuckDBExecutor(args.db), store)
+        result = engine.query_metrics(**params)
     else:
         with tempfile.TemporaryDirectory(prefix="metrickite_explain_") as tmp_dir:
             engine = AnalysisEngine(catalog, DuckDBExecutor(None), SessionStore(tmp_dir))
-            result = engine.explain_query(
-                metrics=metrics,
-                dimensions=dimensions,
-                start_date=start_date,
-                end_date=end_date,
-                time_grain=time_grain,
-                time_dimension=time_dimension,
-                filters=filters,
-                limit=limit,
-            )
+            result = engine.explain_query(**params)
 
     _print_json(result)
     return 0 if result.get("ok") else 1
@@ -309,7 +341,18 @@ def _add_query_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--time-grain", default="total", help="Time grain (total, day, month, PT15M, ...).")
     p.add_argument("--time-dimension", help="Optional qualified role-playing time dimension.")
     p.add_argument("--filters", help="Optional JSON array of {field, op, value} filter objects.")
-    p.add_argument("--limit", type=int, default=1000, help="Row limit (1..10000, default: 1000).")
+    p.add_argument(
+        "--explicit-paths", action="append",
+        help='JSON object mapping "dataset" or "root->dataset" to an ordered array of relationship names.',
+    )
+    p.add_argument(
+        "--order-by", action="append",
+        help=(
+            "JSON array of clauses in priority order. Each clause has an output field, "
+            "optional direction (asc/desc, default asc) and nulls (first/last, default last)."
+        ),
+    )
+    p.add_argument("--limit", default="1000", help="Row limit (1..10000, default: 1000).")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -426,36 +469,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sql_dir=args.sql_dir,
             schemas_raw=args.schemas,
         )
-    if args.command == "explain":
-        return _cmd_explain_or_query(
-            is_query=False,
-            model_path=args.model,
-            db_path=":memory:",
-            metrics_raw=args.metrics,
-            dimensions_raw=args.dimensions,
-            start_date=args.start_date,
-            end_date=args.end_date,
-            time_grain=args.time_grain,
-            time_dimension=args.time_dimension,
-            filters_raw=args.filters,
-            sessions_dir=None,
-            limit=args.limit,
-        )
-    if args.command == "query":
-        return _cmd_explain_or_query(
-            is_query=True,
-            model_path=args.model,
-            db_path=args.db,
-            metrics_raw=args.metrics,
-            dimensions_raw=args.dimensions,
-            start_date=args.start_date,
-            end_date=args.end_date,
-            time_grain=args.time_grain,
-            time_dimension=args.time_dimension,
-            filters_raw=args.filters,
-            sessions_dir=args.sessions_dir,
-            limit=args.limit,
-        )
+    if args.command in ("explain", "query"):
+        return _cmd_explain_or_query(args)
     if args.command == "mcp-config":
         return _cmd_mcp_config(
             directory=args.directory,

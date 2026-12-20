@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter
 import re
 from typing import Any
 
@@ -11,6 +11,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 import yaml
 
+from metrickite.modeling.adoption import assess_relationships
 from metrickite.semantic.ossie_validator import (
     METRICKITE_EXT_VERSION,
     METRICKITE_VENDOR_NAME,
@@ -31,26 +32,6 @@ def _safe_sql_ident(name: str) -> str:
         except ParseError:
             pass
     return '"' + name.replace('"', '""') + '"'
-
-
-def _creates_dim_cycle(
-    adj: dict[str, set[str]],
-    src: str,
-    dst: str,
-) -> bool:
-    if src == dst:
-        return True
-    visited: set[str] = {dst}
-    queue: deque[str] = deque([dst])
-    while queue:
-        cur = queue.popleft()
-        if cur == src:
-            return True
-        for nxt in adj.get(cur, ()):
-            if nxt not in visited:
-                visited.add(nxt)
-                queue.append(nxt)
-    return False
 
 
 def _select_primary_time_column(columns: list[dict[str, Any]], *, pure_ossie: bool) -> dict[str, Any] | None:
@@ -118,65 +99,30 @@ def scaffold_ossie_model(
 
     tables_by_name = {t["name"]: t for t in tables}
 
-    # 1. Select conflict-free, cycle-free recommended relationships
-    raw_rels = [
-        r
-        for r in (profile.get("candidate_relationships") or [])
-        if r.get("gate3_compatible", False)
-        and (r.get("status") == "recommended" or float(r.get("confidence", 0.0)) >= min_rel_confidence)
+    # Reassess all candidates together. Saved profiles may have stale status
+    # flags or edited scores. A threshold can only narrow the verified set.
+    candidates = profile.get("candidate_relationships") or []
+    reviewed = assess_relationships(tables_by_name, candidates)
+    chosen_rels = [
+        edge for original, edge in zip(candidates, reviewed)
+        if original.get("adoption") == edge["adoption"] == "verified"
+        and original["verification"].get("adoption") == "verified"
+        and float(edge.get("confidence", 0.0)) >= min_rel_confidence
     ]
-    raw_rels.sort(
-        key=lambda r: (
-            0 if r.get("status") == "recommended" else 1,
-            -float(r.get("confidence", 0.0)),
-            r["from_table"],
-            r["from_column"],
-            r["to_table"],
-        )
-    )
+    pair_counts = Counter((r["from_table"], r["to_table"]) for r in chosen_rels)
 
-    chosen_rels: list[dict[str, Any]] = []
-    seen_from_col: set[tuple[str, str]] = set()
-    dim_adj: dict[str, set[str]] = {}
-    pair_counts: dict[tuple[str, str], int] = {}
-
-    for rel in raw_rels:
-        f_col_key = (rel["from_table"], rel["from_column"])
-        if f_col_key in seen_from_col:
-            continue
-        from_t = rel["from_table"]
-        to_t = rel["to_table"]
-        if from_t not in tables_by_name or to_t not in tables_by_name or from_t == to_t:
-            continue
-        if tables_by_name[from_t].get("role_hint") == "dim" and tables_by_name[to_t].get("role_hint") == "dim":
-            if _creates_dim_cycle(dim_adj, from_t, to_t):
-                continue
-            dim_adj.setdefault(from_t, set()).add(to_t)
-        seen_from_col.add(f_col_key)
-        chosen_rels.append(rel)
-        pair_counts[(from_t, to_t)] = pair_counts.get((from_t, to_t), 0) + 1
-
-    # 2. Finalize dataset kinds (`fact` vs `dim`) obeying Gate 2 & Gate 3
+    # Only non-targets can be promoted when no fact table was identified.
     dim_targets = {r["to_table"] for r in chosen_rels}
-    dim_ref_cols: dict[str, list[str]] = {}
-    for rel in chosen_rels:
-        dim_ref_cols.setdefault(rel["to_table"], []).append(rel["to_column"])
-
-    dataset_kinds: dict[str, str] = {}
-    for tbl in tables:
-        name = tbl["name"]
-        if name in dim_targets:
-            dataset_kinds[name] = "dim"
-        else:
-            dataset_kinds[name] = "fact" if tbl.get("role_hint") == "fact" else "dim"
-
+    dataset_kinds = {
+        t["name"]: "fact" if t.get("role_hint") == "fact" else "dim" for t in tables
+    }
     if not any(kind == "fact" for kind in dataset_kinds.values()):
         non_targets = [t for t in tables if t["name"] not in dim_targets]
         pool = non_targets or tables
         chosen_fact = max(pool, key=lambda t: (t.get("row_count", 0), t["name"]))
         dataset_kinds[chosen_fact["name"]] = "fact"
 
-    # 3. Assign unique names to relationships
+    # Assign unique names to relationships.
     used_rel_names: set[str] = set()
     ossie_relationships: list[dict[str, Any]] = []
     for rel in chosen_rels:
@@ -198,11 +144,7 @@ def scaffold_ossie_model(
             "to": rel["to_table"],
             "from_columns": [rel["from_column"]],
             "to_columns": [rel["to_column"]],
-            "cardinality": rel.get("cardinality") or "ManyToOne",
-            "description": (
-                f"Auto-discovered link (containment={rel.get('containment')}, "
-                f"confidence={rel.get('confidence')})."
-            ),
+            "cardinality": rel["cardinality"],
         }
         ossie_relationships.append(rel_obj)
 
@@ -247,16 +189,6 @@ def scaffold_ossie_model(
         cand_pks = tbl.get("candidate_primary_keys") or []
         pk_cols: list[str] = list(cand_pks[0]["columns"]) if cand_pks else []
         unique_keys: list[list[str]] = [list(pk["columns"]) for pk in cand_pks[1:]]
-        if t_name in dim_ref_cols:
-            first_ref = [dim_ref_cols[t_name][0]]
-            if not pk_cols:
-                pk_cols = first_ref
-            elif len(first_ref) == 1 and first_ref != pk_cols and first_ref not in unique_keys:
-                unique_keys.append(first_ref)
-            for ref_col in dim_ref_cols[t_name]:
-                ref_list = [ref_col]
-                if ref_list != pk_cols and ref_list not in unique_keys:
-                    unique_keys.append(ref_list)
 
         fields_out: list[dict[str, Any]] = []
         for col in columns:

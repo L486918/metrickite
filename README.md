@@ -91,6 +91,17 @@ metrickite mcp-config --model metrickite/model.yaml --db <db_or_:memory:>
 metrickite serve --model metrickite/model.yaml --db <db_or_:memory:>
 ```
 
+`explain` 和 `query` 共用路径和排序参数。以下示例采用电商测试库的字段和关系名，按收货城市统计销售额最高的 10 个地区。金额相同时按地区名称升序排列。
+
+```bash
+args=(--model model.yaml --metrics total_gross_amount --dimensions dim_cities.region
+      --explicit-paths '{"fct_orders->dim_cities":["fct_orders_shipping_city_id_to_dim_cities"]}'
+      --order-by '[{"field":"total_gross_amount","direction":"desc"},{"field":"dim_cities.region","direction":"asc"}]'
+      --limit 10)
+metrickite explain "${args[@]}"
+metrickite query "${args[@]}" --db ecommerce.duckdb
+```
+
 ## License
 
 本项目采用 [MIT License](LICENSE) 开源协议。

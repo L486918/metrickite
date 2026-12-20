@@ -15,6 +15,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from metrickite.errors import ExecutionError
+from metrickite.modeling.adoption import assess_relationships
 from metrickite.modeling.naming import NamingPatterns
 from metrickite.runtime.executor import df_to_json_records, to_json_scalar
 
@@ -233,6 +234,18 @@ def _compute_name_score(
     if fc == "id" and tc == "id":
         return 0.10
     return 0.0
+
+
+def _literal_match(fc: str, tc: str, family: str, to_table: str) -> str | None:
+    """Narrow exceptions to the learned entity + suffix rule. No fuzzy prefix scores."""
+    if family == "String" and fc == tc and len(fc) >= 3 and fc.isalpha() and not _col_stem(fc)[1]:
+        return "shared_string_attribute"
+    source, source_key = _col_stem(fc)
+    target, target_key = _col_stem(tc)
+    if source_key and target_key and source != target and target == _strip_table_stem(to_table):
+        if any(source in group and target in group for group in _ENTITY_SYNONYMS):
+            return "entity_synonym"
+    return None
 
 
 def _strip_quotes_ident(raw: str) -> str:
@@ -573,32 +586,45 @@ def _discover_relationships(
         verify_key_data,
     )
 
-    # Map declared FKs
-    declared_fk_lookup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    # A column pair from a composite FK is a lead, never a single-column FK.
+    declared_fk_lookup: set[tuple[str, str, str, str]] = set()
+    composite_parts: set[tuple[str, str, str, str]] = set()
     for from_name, info in declared_constraints.items():
         for fk in info["foreign_keys"]:
-            if len(fk["from_columns"]) == 1:
-                declared_fk_lookup[
-                    (from_name, fk["from_columns"][0], fk["to_table"], fk["to_columns"][0])
-                ] = fk
+            pairs = declared_fk_lookup if len(fk["from_columns"]) == 1 else composite_parts
+            for source_col, target_col in zip(fk["from_columns"], fk["to_columns"]):
+                pairs.add((from_name, source_col, fk["to_table"], target_col))
 
     patterns = NamingPatterns(tables_by_name, declared_constraints)
-    # Collect eligible target single-column unique keys per table
-    target_keys: list[tuple[str, dict[str, Any]]] = []
+    # An unsafe target is still worth reporting when the pair has evidence.
+    # Keep eligibility separate so we never probe arbitrary pairs of non-keys.
+    target_keys: list[tuple[str, dict[str, Any], bool]] = []
     for t_name, tbl in tables_by_name.items():
         if tbl["row_count"] == 0:
             continue
         for col in tbl["columns"]:
-            if (
-                col["ossie_datatype"] in ("String", "Integer")
-                and col["non_null_count"] == col["distinct_count"] == tbl["row_count"]
-                and not col["is_time_candidate"]
+            if col["ossie_datatype"] not in ("String", "Integer") or col["is_time_candidate"]:
+                continue
+            eligible = (
+                col["non_null_count"] == col["distinct_count"] == tbl["row_count"]
                 and covers_declared_key([col["name"]], declared_constraints[t_name]) is not False
-            ):
-                target_keys.append((t_name, col))
+            )
+            target_keys.append((t_name, col, eligible))
 
     raw_candidates: list[dict[str, Any]] = []
     suppressed_collisions = 0
+    samples: dict[tuple[str, str], set] = {}
+
+    def sample_keys(spec: _TableSpec, column: str) -> set:
+        key = (spec.logical_name, column)
+        if key not in samples:
+            col = _quote_ident(column)
+            exec_counter[0] += 1
+            samples[key] = {row[0] for row in conn.execute(
+                f"SELECT DISTINCT {col} FROM {spec.query_ref} WHERE {col} IS NOT NULL "
+                f"ORDER BY hash({col}), 1 LIMIT {sample_limit}"
+            ).fetchall()}
+        return samples[key]
 
     for from_name, from_tbl in tables_by_name.items():
         if from_tbl["row_count"] == 0:
@@ -609,14 +635,15 @@ def _discover_relationships(
             if from_family is None or from_col["non_null_count"] == 0 or from_col["is_time_candidate"]:
                 continue
 
-            for to_name, to_col in target_keys:
+            for to_name, to_col, eligible in target_keys:
                 if from_name == to_name:
                     continue
                 to_spec = specs_by_name[to_name]
                 if not compatible_key_types(from_col["duckdb_type"], to_col["duckdb_type"]):
                     continue
 
-                is_declared_fk = (from_name, from_col["name"], to_name, to_col["name"]) in declared_fk_lookup
+                pair = (from_name, from_col["name"], to_name, to_col["name"])
+                is_declared_fk = pair in declared_fk_lookup
                 fc, tc = from_col["name"].lower(), to_col["name"].lower()
                 lineage = set(sql_hints.get((from_name.lower(), fc, to_name.lower(), tc), ()))
                 lineage.update(sql_hints.get(
@@ -632,6 +659,7 @@ def _discover_relationships(
                 if fc == tc and not re.search(r"[^\W\d_]{2,}", fc):
                     legacy_score = 0.0
                 name_evidence["literal_or_synonym_score"] = legacy_score
+                name_evidence["literal_match"] = _literal_match(fc, tc, from_family, to_name)
                 name_score = max(legacy_score, name_evidence["score"])
                 # Stripping table prefixes can make unrelated keys identical.
                 # Let a declaration or actual join disambiguate those names.
@@ -641,18 +669,28 @@ def _discover_relationships(
                 if unresolved_name:
                     name_score = 0.0
 
-                # Skip obvious non-key metric decimals/integers unless matching name or declared/SQL hint
-                if (
-                    not from_col["is_key_like"]
-                    and name_score == 0.0
-                    and not is_declared_fk
-                    and not has_sql_hint
-                    and _NON_ADDITIVE_COL_RE.search(from_col["name"])
+                names = name_evidence["evidence"]
+                # A partial composite key can have a zero name score precisely
+                # because the other part is missing. Keep its entity evidence.
+                plausible = bool(
+                    is_declared_fk or has_sql_hint or pair in composite_parts
+                    or name_evidence["literal_match"]
+                    or (names.get("entity_match") and names.get("suffix_match")
+                        and names["target_key"] != "undeclared_alternative")
+                    or (fc == tc and fc != "id" and legacy_score and (
+                        from_col["is_key_like"] or to_col["is_key_like"]
+                        or names["target_key"] == "composite_part"
+                    ))
+                )
+                # Retain anonymous overlaps and integer-key collisions as sample
+                # evidence, but do not run full checks on such pairs.
+                if not plausible and not (
+                    eligible and (fc == tc or (from_col["is_key_like"] and to_col["is_key_like"]))
                 ):
                     continue
 
                 # Range pruning for Integer keys
-                if from_family == "Integer" and not is_declared_fk and not has_sql_hint:
+                if from_family == "Integer" and not plausible:
                     f_min, f_max = from_col["min"], from_col["max"]
                     t_min, t_max = to_col["min"], to_col["max"]
                     if f_min is not None and f_max is not None and t_min is not None and t_max is not None:
@@ -663,30 +701,32 @@ def _discover_relationships(
                 if (
                     from_family == "String"
                     and from_col["distinct_count"] <= 2
-                    and name_score == 0.0
-                    and not is_declared_fk
-                    and not has_sql_hint
+                    and not plausible
                 ):
                     continue
 
-                f_qcol = _quote_ident(from_col["name"])
-                t_qcol = _quote_ident(to_col["name"])
-                # Order the distinct domain by hash, not by the key itself. The
-                # secondary sort makes hash ties deterministic.
-                sql = (
-                    f"WITH src AS ("
-                    f"SELECT DISTINCT {f_qcol} AS k FROM {from_spec.query_ref} "
-                    f"WHERE {f_qcol} IS NOT NULL ORDER BY hash({f_qcol}), 1 LIMIT {sample_limit}"
-                    f"), dst AS ("
-                    f"SELECT DISTINCT {t_qcol} AS k FROM {to_spec.query_ref} "
-                    f"WHERE {t_qcol} IS NOT NULL"
-                    f") SELECT COUNT(*) AS sampled_distinct, COUNT(dst.k) AS matched_distinct "
-                    f"FROM src LEFT JOIN dst ON src.k = dst.k"
-                )
-                exec_counter[0] += 1
-                sampled_distinct, matched_distinct = conn.execute(sql).fetchone()
-                sampled_distinct = int(sampled_distinct or 0)
-                matched_distinct = int(matched_distinct or 0)
+                # Reuse bounded distinct domains across collision probes. A
+                # truncated target sample must never stand in for the full key set.
+                if from_family == "Integer" and to_col["distinct_count"] <= sample_limit:
+                    source_keys = sample_keys(from_spec, from_col["name"])
+                    target_keys_sample = sample_keys(to_spec, to_col["name"])
+                    sampled_distinct = len(source_keys)
+                    matched_distinct = len(source_keys & target_keys_sample)
+                else:
+                    f_qcol = _quote_ident(from_col["name"])
+                    t_qcol = _quote_ident(to_col["name"])
+                    sql = (
+                        f"WITH src AS ("
+                        f"SELECT DISTINCT {f_qcol} AS k FROM {from_spec.query_ref} "
+                        f"WHERE {f_qcol} IS NOT NULL ORDER BY hash({f_qcol}), 1 LIMIT {sample_limit}"
+                        f"), dst AS ("
+                        f"SELECT DISTINCT {t_qcol} AS k FROM {to_spec.query_ref} "
+                        f"WHERE {t_qcol} IS NOT NULL"
+                        f") SELECT COUNT(*) AS sampled_distinct, COUNT(dst.k) AS matched_distinct "
+                        f"FROM src LEFT JOIN dst ON src.k = dst.k"
+                    )
+                    exec_counter[0] += 1
+                    sampled_distinct, matched_distinct = conn.execute(sql).fetchone()
                 if sampled_distinct == 0:
                     continue
 
@@ -699,7 +739,7 @@ def _discover_relationships(
                 # Recheck plausible links before a biased sample can remove or
                 # promote one. Keep sample statistics separate from full counts.
                 verification = None
-                if is_declared_fk or has_sql_hint or name_score >= 0.55:
+                if plausible:
                     exec_counter[0] += 1
                     try:
                         verification = verify_key_data(
@@ -739,14 +779,17 @@ def _discover_relationships(
                         "orphan_distinct_sampled": orphan_sampled,
                         "containment": containment,
                         "containment_denominator": sampled_distinct,
-                        "reverse_coverage": matched_distinct / target_distinct,
+                        "reverse_coverage": matched_distinct / target_distinct if target_distinct else None,
                         "reverse_coverage_denominator": target_distinct,
-                        "reverse_coverage_kind": "lower_bound" if truncated else "exact",
+                        "reverse_coverage_kind": (
+                            "undefined" if not target_distinct else "lower_bound" if truncated else "exact"
+                        ),
                         "verification": verification,
                         "name_score": round(name_score, 4),
                         "name_evidence": name_evidence,
                         "unresolved_name": unresolved_name,
                         "is_declared_fk": is_declared_fk,
+                        "is_composite_fk_part": pair in composite_parts,
                         "has_sql_hint": has_sql_hint,
                         "lineage_sources": sorted(lineage),
                     }
@@ -815,7 +858,7 @@ def _discover_relationships(
 
             # A small sample cannot establish low coverage. Even the *maximum*
             # possible coverage must be low, and semantic evidence weak.
-            max_coverage = cand["source_distinct"] / cand["target_distinct"]
+            max_coverage = cand["source_distinct"] / cand["target_distinct"] if cand["target_distinct"] else 0
             if (
                 cand["type_family"] == "Integer"
                 and cand["name_score"] < 0.20
@@ -874,7 +917,7 @@ def _discover_relationships(
                 entry["status"] = "low_confidence"
                 suppressed_collisions += 1
                 final_candidates.append(entry)
-            elif entry["confidence"] >= 0.35 or (
+            elif entry["verification"] or entry["confidence"] >= 0.35 or (
                 entry["containment"] >= 0.80 and "target_not_dim_gate3_incompatible" not in entry["signals"]
             ):
                 if "low_coverage_name_mismatch_penalty" in entry["signals"]:
@@ -891,7 +934,7 @@ def _discover_relationships(
             e["to_table"],
         )
     )
-    return final_candidates, suppressed_collisions
+    return assess_relationships(tables_by_name, final_candidates), suppressed_collisions
 
 
 def _build_clarification_questions(
@@ -948,9 +991,9 @@ def _build_clarification_questions(
     ambiguous_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     role_playing_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for rel in relationships:
-        if rel["status"] == "ambiguous":
+        if rel["adoption"] == "ambiguous":
             ambiguous_groups.setdefault((rel["from_table"], rel["from_column"]), []).append(rel)
-        elif rel["status"] == "recommended":
+        elif rel["adoption"] == "verified":
             role_playing_groups.setdefault((rel["from_table"], rel["to_table"]), []).append(rel)
 
     for (f_tbl, f_col), grp in ambiguous_groups.items():
@@ -1331,6 +1374,10 @@ def profile_datasource(
             "columns_profiled": sum(len(t["columns"]) for t in tables_out),
             "recommended_relationships": recommended_cnt,
             "ambiguous_relationships": ambiguous_cnt,
+            "adoption_counts": {
+                decision: sum(r["adoption"] == decision for r in candidate_relationships)
+                for decision in ("verified", "proposed", "ambiguous", "rejected")
+            },
             "suppressed_collisions": suppressed_collisions,
             "clarification_question_count": len(clarification_questions),
         },

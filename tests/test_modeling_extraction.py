@@ -66,6 +66,10 @@ def test_profile_and_scaffold_commerce_warehouse(
     order_rel = next(r for r in rec_rels if r["from_table"] == "dws_order_store_1d")
     assert order_rel["orphan_distinct_sampled"] == 1
     assert 0.95 < order_rel["containment"] < 1.0
+    # A strong name match is worth showing, but an unmatched non-null key
+    # must not silently promote the link into the generated catalog.
+    assert order_rel["verification"]["orphan_rows"] == 1
+    assert order_rel["adoption"] == "proposed"
 
     # Clarification question emitted for pre-aggregated ADS table
     assert any(
@@ -81,12 +85,23 @@ def test_profile_and_scaffold_commerce_warehouse(
     assert "nonportable_extensions" not in yaml_pure
     assert "total_gross_sales" in cat_superset.metrics
     assert "total_gross_sales" in cat_pure.metrics
+    for catalog in (cat_superset, cat_pure):
+        assert {(r.from_dataset, r.to_dataset) for r in catalog.relationships.values()} == {
+            ("dws_shipment_store_1d", "dim_store")
+        }
 
-    # Reconcile queried metric against raw DuckDB SQL
+    # The missing reference blocks only the cross-table query. All order
+    # amounts, including the orphan's, remain in the ungrouped total.
     engine = AnalysisEngine(cat_superset, DuckDBExecutor(warehouse_db), SessionStore(tmp_path / "sess"))
-    res = engine.query_metrics(
+    blocked = engine.query_metrics(
         metrics=["total_gross_sales"],
         dimensions=["dim_store.region"],
+        start_date="2026-07-01",
+        end_date="2026-08-01",
+    )
+    assert not blocked["ok"] and blocked["code"] == "DIMENSION_UNREACHABLE"
+    res = engine.query_metrics(
+        metrics=["total_gross_sales"],
         start_date="2026-07-01",
         end_date="2026-08-01",
     )

@@ -308,6 +308,34 @@ class QueryPlanner:
             for cf in dim_fields
         )
 
+        target_datasets = dict.fromkeys(
+            [cf.dataset for cf in dim_fields] + [cf.dataset for _, cf in filter_fields]
+        )
+        if query.explicit_paths:
+            # A root-specific choice overrides the default only for that root.
+            # Reject typos and defaults shadowed for every root, even on unique joins.
+            pairs = {
+                f"{root}->{target}": target
+                for root in bucket_metrics
+                for target in target_datasets
+                if root != target
+            }
+            active_keys = {
+                key if key in query.explicit_paths else target for key, target in pairs.items()
+            }
+            for key in query.explicit_paths:
+                if key not in active_keys:
+                    raise StructuredQueryError(
+                        code="INVALID_EXPLICIT_PATH",
+                        message=f"Path key '{key}' does not select a join in this query.",
+                        received=key,
+                        candidates=list(pairs),
+                        repair_hint=(
+                            "Use a target dataset or 'root->target' for a requested join. "
+                            "Remove unused or fully overridden paths."
+                        ),
+                    )
+
         subqueries: list[SubQueryPlan] = []
         for idx, (root_name, base_names) in enumerate(bucket_metrics.items()):
             bucket_alias = f"cte_{idx}"
@@ -316,9 +344,7 @@ class QueryPlanner:
 
             joins, alias_by_dataset = self._resolve_bucket_joins(
                 root_name=root_name,
-                target_datasets=dict.fromkeys(
-                    [cf.dataset for cf in dim_fields] + [cf.dataset for _, cf in filter_fields]
-                ),
+                target_datasets=target_datasets,
                 explicit_paths=query.explicit_paths,
             )
 
@@ -627,52 +653,29 @@ class QueryPlanner:
                     ),
                 )
 
-            chosen_path: tuple[CompiledRelationship, ...]
-            explicit = explicit_paths.get(f"{root_name}->{target}") or explicit_paths.get(target)
-
-            if len(paths) == 1:
+            key = f"{root_name}->{target}"
+            explicit = explicit_paths.get(key, explicit_paths.get(target))
+            if explicit is None and len(paths) == 1:
                 chosen_path = paths[0]
-                if explicit is not None and [r.name for r in chosen_path] != list(explicit):
-                    raise StructuredQueryError(
-                        code="INVALID_EXPLICIT_PATH",
-                        message=(
-                            f"Provided explicit_paths {explicit} does not match the legal join path "
-                            f"for '{root_name} -> {target}'."
-                        ),
-                        expected=[[r.name for r in p] for p in paths],
-                        received=explicit,
-                        candidates=[" -> ".join(r.name for r in p) for p in paths],
-                        repair_hint="Pass exact relationship names from candidates or omit explicit_paths.",
-                    )
             else:
-                formatted_candidates = [" -> ".join(r.name for r in p) for p in paths]
-                if explicit is None:
+                options = [[r.name for r in path] for path in paths]
+                if explicit not in options:
                     raise StructuredQueryError(
-                        code="AMBIGUOUS_JOIN_PATH",
+                        code="AMBIGUOUS_JOIN_PATH" if explicit is None else "INVALID_EXPLICIT_PATH",
                         message=(
-                            f"Multiple join paths exist from '{root_name}' to '{target}'. "
-                            "Specify explicit_paths to disambiguate."
+                            f"Multiple join paths exist from '{root_name}' to '{target}'."
+                            if explicit is None
+                            else f"Path {explicit} does not match any valid path for '{key}'."
                         ),
-                        candidates=formatted_candidates,
-                        repair_hint=(
-                            f"Pass explicit_paths={{'{target}': [<relationship_name>, ...]}} "
-                            "using one of the candidate paths."
-                        ),
-                    )
-                matched = [p for p in paths if [r.name for r in p] == list(explicit)]
-                if not matched:
-                    raise StructuredQueryError(
-                        code="INVALID_EXPLICIT_PATH",
-                        message=(
-                            f"Provided explicit_paths {explicit} does not match any valid path "
-                            f"from '{root_name}' to '{target}'."
-                        ),
-                        expected=[[r.name for r in p] for p in paths],
+                        expected=options,
                         received=explicit,
-                        candidates=formatted_candidates,
-                        repair_hint=f"Choose one of the valid paths in candidates for '{target}'.",
+                        candidates=[" -> ".join(names) for names in options],
+                        repair_hint=(
+                            f"Set explicit_paths[\"{key}\"] to one of the relationship "
+                            "arrays in expected, in the given order."
+                        ),
                     )
-                chosen_path = matched[0]
+                chosen_path = paths[options.index(explicit)]
 
             cur_alias = "base"
             for rel in chosen_path:

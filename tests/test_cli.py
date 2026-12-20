@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
+import duckdb
 import pytest
 
-from metrickite import cli
+from metrickite import cli, load_catalog
 from metrickite.mcp_server.server import create_mcp_server
 
 
@@ -105,9 +107,19 @@ def test_cli_profile_scaffold_explain_and_query(
     assert prof_payload["profiling_stats"]["tables_profiled"] == 4
     assert prof_payload["profiling_stats"]["recommended_relationships"] == 2
 
+    # The original warehouse deliberately lacks one store. Repair a private
+    # copy before profiling again, leaving the shared orphan fixture intact.
+    repaired = tmp_path / "repaired.duckdb"
+    shutil.copyfile(warehouse_db, repaired)
+    with duckdb.connect(str(repaired)) as conn:
+        conn.execute("""
+            INSERT INTO dim.dim_store
+            VALUES ('ST_ORPHAN_999', 'TEST', 'Restored', DATE '2026-01-01', 'ONLINE', 'STANDARD', 10)
+        """)
+
     # 2. metrickite scaffold (superset & --pure-ossie) + validate
     draft_superset = tmp_path / "draft_superset.yaml"
-    rc_scaf1 = cli.main(["scaffold", str(warehouse_db), "--output", str(draft_superset)])
+    rc_scaf1 = cli.main(["scaffold", str(repaired), "--output", str(draft_superset)])
     assert rc_scaf1 == 0
     scaf1_summary = json.loads(capsys.readouterr().out)
     assert scaf1_summary["ok"] is True
@@ -119,7 +131,7 @@ def test_cli_profile_scaffold_explain_and_query(
 
     draft_pure = tmp_path / "draft_pure.yaml"
     rc_scaf2 = cli.main(
-        ["scaffold", str(warehouse_db), "--pure-ossie", "--output", str(draft_pure)]
+        ["scaffold", str(repaired), "--pure-ossie", "--output", str(draft_pure)]
     )
     assert rc_scaf2 == 0
     scaf2_summary = json.loads(capsys.readouterr().out)
@@ -159,7 +171,7 @@ def test_cli_profile_scaffold_explain_and_query(
             "--model",
             str(draft_superset),
             "--db",
-            str(warehouse_db),
+            str(repaired),
             "--sessions-dir",
             str(tmp_path / "cli_sessions"),
             "--metrics",
@@ -179,3 +191,62 @@ def test_cli_profile_scaffold_explain_and_query(
     assert hashlib.sha256(draft_superset.read_bytes()).digest() == digest
     assert qry_payload["row_count"] >= 3
     assert any(r["dim_store.region"] == "APAC" for r in qry_payload["rows"])
+    actual = {row["dim_store.region"]: row["total_gross_sales"] for row in qry_payload["rows"]}
+    with duckdb.connect(str(repaired), read_only=True) as conn:
+        expected = dict(conn.execute("""
+            SELECT region, sum(gross_sales)
+            FROM dws.dws_order_store_1d JOIN dim.dim_store USING (store_id)
+            WHERE dt >= '20260701' AND dt < '20260801' GROUP BY region
+        """).fetchall())
+    assert actual == pytest.approx(expected, abs=0.001)
+    assert actual["TEST"] == pytest.approx(420.50)
+
+
+def test_generated_date_roles_change_the_year_filtered_ranking(tmp_path, capsys):
+    """The same frozen model must answer both questions, with no path guessing."""
+    db = tmp_path / "orders.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""
+            CREATE TABLE dim_day(d_day_key INTEGER PRIMARY KEY, d_year INTEGER);
+            INSERT INTO dim_day VALUES (10, 1997), (11, 1998), (12, 1999);
+            CREATE TABLE dim_product(p_product_key INTEGER PRIMARY KEY, p_brand VARCHAR);
+            INSERT INTO dim_product VALUES (21, 'A'), (22, 'B');
+            CREATE TABLE fact_orders(
+                o_order_key INTEGER PRIMARY KEY, o_product_key INTEGER,
+                o_sold_day_key INTEGER, o_ship_day_key INTEGER, o_amount DECIMAL(10,2)
+            );
+            INSERT INTO fact_orders VALUES
+                (1, 21, 11, 12, 60.00), (2, 22, 10, 11, 70.00),
+                (3, 21, 11, 11, 10.00), (4, 22, 11, 11, 25.00);
+        """)
+    draft = tmp_path / "draft.yaml"
+    assert cli.main(["scaffold", str(db), "--output", str(draft)]) == 0
+    capsys.readouterr()
+    catalog = load_catalog(draft, strict_ossie=True)
+    dates = {
+        link.from_columns[0]: link.name for link in catalog.relationships.values()
+        if link.from_dataset == "fact_orders" and link.to_dataset == "dim_day"
+    }
+    assert set(dates) == {"o_sold_day_key", "o_ship_day_key"}
+    args = [
+        "--model", str(draft), "--metrics", "total_o_amount",
+        "--dimensions", "dim_product.p_brand",
+        "--filters", '[{"field":"dim_day.d_year","op":"=","value":1998}]',
+        "--order-by", '[{"field":"total_o_amount","direction":"desc"}]',
+    ]
+    assert cli.main(["explain", *args]) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "AMBIGUOUS_JOIN_PATH"
+    for column, expected in [
+        ("o_sold_day_key", [("A", 70), ("B", 25)]),
+        ("o_ship_day_key", [("B", 95), ("A", 10)]),
+    ]:
+        selected = [*args, "--explicit-paths", json.dumps({"dim_day": [dates[column]]})]
+        assert cli.main(["explain", *selected]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert cli.main([
+            "query", *selected, "--db", str(db), "--sessions-dir", str(tmp_path / "sessions")
+        ]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert plan["catalog_version"] == result["catalog_version"] == catalog.version_hash
+        assert plan["compiled_sql"] == result["compiled_sql"]
+        assert [(row["dim_product.p_brand"], row["total_o_amount"]) for row in result["rows"]] == expected
