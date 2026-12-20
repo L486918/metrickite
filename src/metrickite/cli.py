@@ -10,6 +10,7 @@ import tempfile
 from typing import Any, Sequence
 
 from metrickite import __version__
+from metrickite.audit import audit_model, load_scope
 from metrickite.errors import SemanticEngineError, StructuredQueryError
 from metrickite.mcp_server.server import run_mcp_server
 from metrickite.modeling import profile_datasource, scaffold_ossie_yaml, verify_relationship
@@ -156,6 +157,21 @@ def _cmd_validate(model_path: str, compat: bool) -> int:
             "relationship_count": len(catalog.relationships),
         }
     )
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    try:
+        catalog = load_catalog(args.model, strict_ossie=True)
+        scope = load_scope(args.scope) if args.scope else None
+        report = audit_model(catalog, scope, db=args.db)
+    except SemanticEngineError as exc:
+        _print_json(exc.to_dict())
+        return 1
+    except OSError as exc:
+        _print_json({"ok": False, "code": "AUDIT_READ_FAILED", "message": str(exc)})
+        return 1
+    _print_json(report)
     return 0
 
 
@@ -399,6 +415,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow legacy Ossie v0.2 / compact syntax instead of strict Ossie v0.3.0 schema.",
     )
 
+    audit_parser = subparsers.add_parser(
+        "audit", help="Check business scopes without changing the model or executing metric queries."
+    )
+    audit_parser.add_argument("--model", required=True, help="Apache Ossie YAML file or model directory.")
+    audit_parser.add_argument("--scope", help="YAML or JSON scope file. Omit for model-wide checks only.")
+    audit_parser.add_argument("--db", help="Read-only DuckDB or file inventory, as for profile.")
+
     prof_parser = subparsers.add_parser(
         "profile",
         help="Deterministically inspect DuckDB or Parquet/CSV files and discover PKs/FKs.",
@@ -491,6 +514,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_info()
     if args.command == "validate":
         return _cmd_validate(args.path, compat=args.compat)
+    if args.command == "audit":
+        return _cmd_audit(args)
     if args.command == "profile":
         return _cmd_profile(
             args.path,
