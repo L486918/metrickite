@@ -13,6 +13,7 @@ from typing import Any, Iterator, Protocol, Sequence, runtime_checkable
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from metrickite.errors import ExecutionError
 
@@ -85,8 +86,11 @@ def df_to_json_records(df: pd.DataFrame, max_rows: int | None = 50) -> list[dict
 class DuckDBExecutor:
     """Strict read-only DuckDB executor supporting database files and direct Parquet/CSV files."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(
+        self, db_path: Path | str | None = None, *, reject_nonfinite: bool = False,
+    ) -> None:
         self.db_path = db_path
+        self.reject_nonfinite = reject_nonfinite
         self._connection: duckdb.DuckDBPyConnection | None = None
 
     @property
@@ -135,6 +139,18 @@ class DuckDBExecutor:
                 # DuckDB's .df() converts DECIMAL to double before we can save it.
                 relation = conn.sql(sql)
                 table = relation.to_arrow_table() if hasattr(relation, "to_arrow_table") else relation.arrow()
+                # After conversion to pandas, a SQL NULL and a floating NaN
+                # can be indistinguishable. Check the original values for reconciliation.
+                if self.reject_nonfinite:
+                    for name, column in zip(table.column_names, table.columns):
+                        if pa.types.is_floating(column.type) and any(
+                            v is not None and not math.isfinite(v) for v in column.to_pylist()
+                        ):
+                            raise ExecutionError(
+                                code="NON_FINITE_RESULT",
+                                message=f"Column '{name}' contains NaN or infinity.",
+                                repair_hint="Check the source values and numeric expressions before reconciling.",
+                            )
                 df = table.to_pandas(integer_object_nulls=True)
         except duckdb.Error as exc:
             raise ExecutionError(

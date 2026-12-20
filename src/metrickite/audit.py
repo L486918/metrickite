@@ -115,7 +115,7 @@ def _status(checks: list[_Check]) -> str:
 
 
 def _inventory(
-    catalog: CompiledSemanticCatalog, db: str | Path | None,
+    catalog: CompiledSemanticCatalog, db: str | Path | None, *, verify_snapshot: bool = False,
 ) -> tuple[_Check, dict[str, dict]]:
     """Match physical identities, not scaffold-generated logical names."""
     sources = {ds.name: ds.source for ds in catalog.datasets.values()}
@@ -132,6 +132,12 @@ def _inventory(
         kind, conn, specs, constraints = _discover_sources(Path(db), schemas=None)
         try:
             database = conn.execute("SELECT current_database()").fetchone()[0]
+            # A view can read files or other state not covered by the DB digest.
+            views = set()
+            if verify_snapshot and kind == "duckdb":
+                views = set(conn.execute(
+                    "SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal"
+                ).fetchall())
         finally:
             conn.close()
         by_source: dict[Any, list[str]] = defaultdict(list)
@@ -151,11 +157,14 @@ def _inventory(
 
     matched = {}
     tables = []
+    unversioned = []
     for spec in specs:
         key = spec.source if spec.is_file else (
             spec.schema_name.translate(_FOLD_IDENTIFIER), spec.raw_name.translate(_FOLD_IDENTIFIER),
         )
         names = by_source.get(key, [])
+        if (spec.schema_name, spec.raw_name) in views:
+            unversioned.extend(names)
         for name in names:
             matched[name] = constraints[spec.logical_name]
         tables.append({
@@ -169,6 +178,7 @@ def _inventory(
         "inventory", status, "核对缺失来源和未纳入表是否影响本次交付，不要求整库纳入。",
         source_type=kind, table_count=len(tables), included_count=included, tables=tables,
         datasets=sources, missing_datasets=missing,
+        **({"database": database, "unversioned_datasets": sorted(unversioned)} if verify_snapshot else {}),
     ), matched
 
 
@@ -435,21 +445,16 @@ def _audit_scope(
             ))
         else:
             missing = sorted(required.intersection(inventory["evidence"]["missing_datasets"]))
+            unversioned = sorted(required.intersection(inventory["evidence"].get("unversioned_datasets", [])))
             checks.append(_check(
-                "source_coverage", "failed" if missing else "passed",
+                "source_coverage", "failed" if missing or unversioned else "passed",
+                "将视图物化到冻结快照，再核对来源。" if unversioned else
                 "核对缺失数据集的 source 和库路径。" if missing else "执行计划并检查实际字段和数据。",
                 datasets=scope_sources, missing_datasets=missing,
+                **({"unversioned_datasets": unversioned} if unversioned else {}),
             ))
 
-    checks.append(_check(
-        "reconciliation", "not_checked", "使用独立基准逐组核对完整语义结果。",
-        code="RECONCILIATION_NOT_RUN", reference_supplied=bool(scope.reconciliation),
-    ))
-    status = _status(checks)
-    return {
-        "name": scope.name, "metrics": scope.metrics, "status": status,
-        "accepted": status == "passed", "checks": checks,
-    }
+    return {"name": scope.name, "metrics": scope.metrics, "checks": checks}
 
 
 def audit_model(
@@ -457,14 +462,16 @@ def audit_model(
     scope: AuditRequest | dict | None = None,
     *,
     db: str | Path | None = None,
+    baseline: str | Path | dict | None = None,
+    sessions_dir: str | Path = ".metrickite/sessions",
 ) -> dict[str, Any]:
     """Check only declared scopes. A completed audit does not imply acceptance.
 
-    Plans use the same dry-run entry point as explain. Only the inventory reads
-    the data source. No query, session frame or independent comparison is run.
+    Without an explicit baseline, only the inventory reads the data source.
+    With one, compare fresh semantic frames for the exact plans checked here.
     """
     request = _request(scope)
-    inventory, constraints = _inventory(catalog, db)
+    inventory, constraints = _inventory(catalog, db, verify_snapshot=baseline is not None)
     definitions = {s.name: _dependencies(catalog, s.metrics) for s in request.scopes}
     affected = defaultdict(list)
     for name, metrics in definitions.items():
@@ -482,11 +489,37 @@ def audit_model(
         scopes = [
             _audit_scope(engine, s, definitions[s.name], inventory, findings) for s in request.scopes
         ]
+    version = None
+    if baseline is None:
+        comparisons = [
+            {"status": "not_checked", "code": "RECONCILIATION_NOT_RUN",
+             "reference_supplied": bool(s.reconciliation)}
+            for s in request.scopes
+        ]
+    else:
+        from metrickite.reconciliation import reconcile_scopes
+
+        version, comparisons = reconcile_scopes(
+            catalog, request, scopes, db=db, baseline=baseline, sessions_dir=sessions_dir,
+            inventory=inventory["evidence"],
+        )
+    for item, comparison in zip(scopes, comparisons, strict=True):
+        state = comparison.pop("status")
+        item["checks"].append(_check(
+            "reconciliation", state,
+            "保留独立基准和完整帧以便复核。" if state == "passed" else
+            "按范围核对数据版本、独立基准和分组差异，重新执行对账。",
+            **comparison,
+        ))
+        item["status"] = _status(item["checks"])
+        item["accepted"] = item["status"] == "passed"
     status = _status(scopes)
     return {
         "ok": True, "catalog_version": catalog.version_hash, "model_name": catalog.model_name,
+        **({"data_version": version} if baseline is not None else {}),
         "model_instructions": catalog.ai_context.instructions,
         "inventory": inventory, "aggregation": aggregation,
         "scopes": scopes, "status": status, "accepted": status == "passed",
-        "next_step": "逐范围复核未通过项。" if scopes else "声明业务范围和指标后再验收。",
+        "next_step": ("按已验收范围交付并保留对账证据。" if status == "passed" else
+                      "逐范围复核未通过项。" if scopes else "声明业务范围和指标后再验收。"),
     }

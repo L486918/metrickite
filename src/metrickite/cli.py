@@ -14,6 +14,7 @@ from metrickite.audit import audit_model, load_scope
 from metrickite.errors import SemanticEngineError, StructuredQueryError
 from metrickite.mcp_server.server import run_mcp_server
 from metrickite.modeling import profile_datasource, scaffold_ossie_yaml, verify_relationship
+from metrickite.reconciliation import reconcile_metric
 from metrickite.runtime.delivery import frame_payload
 from metrickite.runtime.engine import AnalysisEngine, METRICKITE_CN_NAME, METRICKITE_VISION
 from metrickite.runtime.executor import DuckDBExecutor
@@ -164,7 +165,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     try:
         catalog = load_catalog(args.model, strict_ossie=True)
         scope = load_scope(args.scope) if args.scope else None
-        report = audit_model(catalog, scope, db=args.db)
+        run = reconcile_metric if args.command == "reconcile" else audit_model
+        report = run(catalog, scope, db=args.db, baseline=args.baseline, sessions_dir=args.sessions_dir)
     except SemanticEngineError as exc:
         _print_json(exc.to_dict())
         return 1
@@ -415,12 +417,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow legacy Ossie v0.2 / compact syntax instead of strict Ossie v0.3.0 schema.",
     )
 
-    audit_parser = subparsers.add_parser(
-        "audit", help="Check business scopes without changing the model or executing metric queries."
-    )
-    audit_parser.add_argument("--model", required=True, help="Apache Ossie YAML file or model directory.")
-    audit_parser.add_argument("--scope", help="YAML or JSON scope file. Omit for model-wide checks only.")
-    audit_parser.add_argument("--db", help="Read-only DuckDB or file inventory, as for profile.")
+    for command, help_text in (
+        ("audit", "Check business scopes. Execute semantic queries only with --baseline."),
+        ("reconcile", "Compare fresh full semantic frames with independent grouped results."),
+    ):
+        audit_parser = subparsers.add_parser(command, help=help_text)
+        required = command == "reconcile"
+        audit_parser.add_argument("--model", required=True, help="Apache Ossie YAML file or model directory.")
+        audit_parser.add_argument("--scope", required=required, help="YAML or JSON business scopes.")
+        audit_parser.add_argument("--db", required=required, help="Read-only DuckDB or files, as for profile.")
+        audit_parser.add_argument(
+            "--baseline", required=required, help="Independent JSON export. Its SQL is never executed.",
+        )
+        audit_parser.add_argument(
+            "--sessions-dir", default=".metrickite/sessions", help="Persist reconciliation frames here.",
+        )
 
     prof_parser = subparsers.add_parser(
         "profile",
@@ -514,7 +525,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_info()
     if args.command == "validate":
         return _cmd_validate(args.path, compat=args.compat)
-    if args.command == "audit":
+    if args.command in ("audit", "reconcile"):
         return _cmd_audit(args)
     if args.command == "profile":
         return _cmd_profile(
