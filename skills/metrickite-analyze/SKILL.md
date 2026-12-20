@@ -12,7 +12,8 @@ description: >
 ## 四条通用行为准则
 
 0. **会话就绪检查（Standby Mode 热加载）**
-   - 若工具返回 `code: "NO_MODEL_LOADED"`（说明 MCP 会话尚未加载语义模型），先检查当前目录是否存在 `metrickite/model.yaml` / `models/model.yaml` / `model.yaml`，调用 `load_workspace(model_path=..., db_path=...)` 加载；若尚无模型文件，则先切换到 `$metrickite-model` 流程从数据构建模型。
+   - 若工具返回 `NO_MODEL_LOADED`，按用户指定的模型和数据源调用 `load_workspace(model_path=..., db_path=..., strict_ossie=true)`。缺少模型或口径时转入 `$metrickite-model`。自动发现的文件也要核对 `catalog_version` 和数据版本，禁止套用插件示例或其他项目的模型。
+   - 检查本轮 `audit` 的同名范围、指标、分组与日期角色，只有 `scopes[].accepted` 为 `true` 才能标为已验收。未决范围单列。确认记录、连接或热加载成功都不能替代验收。建模验收的数值核对走 CLI 的 `explain`、`query` 和 `frame`，不能用预览或临时 SQL 补齐缺失结果。
 
 1. **理解业务指标（Understand）：先查目录确认口径与手册，再查询**
    - 分析开始前，必须先调用 `search_metrics` 发现候选指标，阅读返回中的模型级 `ai_context` 与 `playbook`（如果当前语义模型配置了领域排查手册）。
@@ -34,7 +35,7 @@ description: >
 
 3. **严禁口算与编造数字，遇到报错按提示自修复**
    - 严禁心算差值、环比或贡献占比；所有数字必须直接引用工具返回字段。
-   - 当工具返回 `ok: false` 时，必须读取 `code`、`candidates` 和 `repair_hint` 自动修正参数重试（例如：改用 `candidates` 中的可上卷替代指标、补充 `explicit_paths` 消歧多跳关系、或调整 `time_grain` / `time_range`）。
+   - 当工具返回 `ok: false` 时，读取 `code`、`candidates` 和 `repair_hint`。在保持口径的前提下修正参数，按已确认的角色填写 `explicit_paths`。涉及指标、渠道、日期或粒度选择时，先解释影响并确认，禁止擅自合并渠道、删根或切换时间范围。
 
 4. **追溯分析结论（Trace）：附带 `frame_id`、冷恢复审计与认识论边界声明**
    - **Step 4 — 血缘回溯 (`inspect_session`)**：汇报结论前核查本次 `session_id` 固化的所有 `frame_id` 及对应编译 SQL。

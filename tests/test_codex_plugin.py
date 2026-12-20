@@ -47,8 +47,28 @@ def test_codex_plugin_manifests_and_skill_sync() -> None:
     install_doc = ROOT_DIR / "agent-install.md"
     assert install_doc.is_file()
     install_text = install_doc.read_text(encoding="utf-8")
-    assert "metrickite-mcp" in install_text
-    assert "/Users/joseph" not in install_text
+    assert "metrickite-mcp" in install_text and "/Users/" not in install_text
+    modeling = (plugin_root / plugin_meta["skills"] / "metrickite-model" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for entry in (install_text, modeling):
+        assert "metrickite.confirmation" in entry and "uv tool dir" in entry
+        assert "metrickite audit --help" in entry and "--baseline" in entry
+        assert "scopes[].accepted" in entry
+        assert "project-notes/" not in entry
+    for skill_name in ("metrickite-model", "metrickite-analyze"):
+        assert f"${skill_name}" in install_text
+    for term in (
+        "verify-relationship", "load_workspace", "search_metrics", "describe_metric",
+        "metrickite validate", "metrickite query", "metrickite frame", "independent_sql",
+        "catalog_version", "data_version", "rank_by", "precision", "query_plan",
+    ):
+        assert term in modeling
+    template = json.loads(modeling.split("```json\n", 1)[1].split("```", 1)[0])
+    assert set(template) == {"draft_sha256", "discovery", "changes", "confirmed", "pending"}
+    assert {"start_date", "end_date", "time_role", "time_dimension", "explicit_paths"} <= set(
+        template["confirmed"][0]
+    )
 
 
 def test_mcp_standby_zero_model_and_hot_load_workspace(
@@ -189,5 +209,6 @@ def test_mcp_cwd_auto_discovery(
             ).data
             assert res["ok"] is True
             assert res["rows"][0]["total_amount"] == pytest.approx(350.5)
+            assert res["session_id"] and res["frame_id"] and res["catalog_version"]
 
     asyncio.run(_run())
