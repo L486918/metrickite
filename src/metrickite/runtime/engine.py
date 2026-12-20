@@ -2,26 +2,29 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date, datetime
 from typing import Any
 
+import pandas as pd
 from pydantic import ValidationError
+from sqlglot import exp
 
 from metrickite.analysis.operators import (
     compare_periods_df,
     compute_additive_contribution,
     compute_rate_mix_contribution,
 )
-from metrickite.compiler.planner import QueryPlanner
+from metrickite.compiler.planner import CompiledQueryPlan, QueryPlanner
 from metrickite.compiler.query import (
     FilterClause,
     HavingClause,
     MetricQuery,
-    OrderClause,
 )
 from metrickite.compiler.sql_builder import SqlBuilder
-from metrickite.errors import SemanticEngineError, StructuredQueryError, suggest_candidates
-from metrickite.runtime.executor import QueryExecutor, df_to_json_records
+from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError, suggest_candidates
+from metrickite.runtime.delivery import MAX_PREVIEW_ROWS, frame_payload, parse_order_by
+from metrickite.runtime.executor import DuckDBExecutor, QueryExecutor
 from metrickite.runtime.session import SessionStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog_from_yaml
@@ -32,7 +35,6 @@ from metrickite.semantic.ossie_validator import (
 from metrickite.semantic.schema import AiContextInfo
 
 
-MAX_PREVIEW_ROWS = 50
 METRICKITE_VERSION = "0.3.0"
 METRICKITE_CN_NAME = "溯鸢"
 METRICKITE_VISION = "让 AI Agent 理解业务指标，探索数据变化，追溯分析结论"
@@ -118,24 +120,6 @@ def _parse_having(raw_having: list[dict[str, Any]] | None) -> list[HavingClause]
                 expected={"metric": "<metric_name>", "op": "=|!=|>|>=|<|<=", "value": 0},
                 received=item,
                 repair_hint="Each having clause must provide metric, op, and numeric value.",
-            ) from exc
-    return parsed
-
-
-def _parse_order_by(raw_order: list[dict[str, Any]] | None) -> list[OrderClause]:
-    if not raw_order:
-        return []
-    parsed: list[OrderClause] = []
-    for item in raw_order:
-        try:
-            parsed.append(OrderClause.model_validate(item))
-        except ValidationError as exc:
-            raise StructuredQueryError(
-                code="INVALID_ORDER_BY_CLAUSE",
-                message=f"Invalid order_by clause {item}: {exc}",
-                expected={"field": "<metric_or_dimension>", "direction": "asc|desc"},
-                received=item,
-                repair_hint="Each order_by clause must provide field and optional direction ('asc'/'desc').",
             ) from exc
     return parsed
 
@@ -329,26 +313,115 @@ class AnalysisEngine:
                 "dialect": self.catalog.dialect,
                 "compiled_sql": sql,
                 "expected_columns": list(plan.expected_columns),
-                "subqueries": [
-                    {
-                        "bucket_alias": sq.bucket_alias,
-                        "root_dataset": sq.root_dataset,
-                        "base_metrics": list(sq.base_metrics),
-                        "join_paths": [
-                            {
-                                "relationship": j.relationship.name,
-                                "from_alias": j.from_alias,
-                                "to_alias": j.alias,
-                                "to_dataset": j.relationship.to_dataset,
-                            }
-                            for j in sq.joins
-                        ],
-                    }
-                    for sq in plan.subqueries
-                ],
+                "subqueries": self._subqueries(plan),
             }
         except SemanticEngineError as exc:
             return exc.to_dict()
+
+    @staticmethod
+    def _subqueries(plan: CompiledQueryPlan) -> list[dict[str, Any]]:
+        return [
+            {
+                "bucket_alias": sq.bucket_alias,
+                "root_dataset": sq.root_dataset,
+                "base_metrics": list(sq.base_metrics),
+                "time_column": sq.time_column,
+                "join_paths": [
+                    {
+                        "relationship": j.relationship.name,
+                        "from_alias": j.from_alias,
+                        "to_alias": j.alias,
+                        "to_dataset": j.relationship.to_dataset,
+                    }
+                    for j in sq.joins
+                ],
+            }
+            for sq in plan.subqueries
+        ]
+
+    def _business_scope(self, plan: CompiledQueryPlan) -> dict[str, Any]:
+        # Snapshot definitions, including dependencies of derived metrics, so
+        # a later model edit cannot silently change the meaning of a frame.
+        definitions = {}
+        pending = list(plan.requested_metrics)
+        while pending:
+            name = pending.pop()
+            if name in definitions:
+                continue
+            metric = self.catalog.metrics[name]
+            definitions[name] = {
+                "description": metric.description,
+                "expression": metric.expression_raw,
+                "unit": metric.unit,
+                "additivity": metric.additivity,
+                "root_datasets": list(self.catalog.metric_root_datasets[name]),
+                "filters": [f.model_dump(mode="json") for f in metric.filters],
+                "ai_context": _ai_context_to_dict(metric.ai_context),
+            }
+            pending.extend(metric.direct_dependencies)
+        return {
+            "model_name": self.catalog.model_name,
+            "model_version": self.catalog.model_version,
+            "metrics": definitions,
+            "root_datasets": [sq.root_dataset for sq in plan.subqueries],
+            "subqueries": self._subqueries(plan),
+            "dimensions": [dim.qualified_name for dim in plan.dimensions],
+            "time_dimension": plan.query.time_dimension,
+            "time_range": plan.time_range,
+            "time_grain": plan.time_grain,
+            "filters": [f.model_dump(mode="json") for f in plan.query.filters],
+            "having": [h.model_dump(mode="json") for h in plan.having],
+        }
+
+    def _execute_plan(self, plan: CompiledQueryPlan) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Execute the exact explain SQL. Only a full page of groups needs a probe."""
+        ast = self.sql_builder.build_ast(plan)
+        sql = ast.sql(dialect=self.catalog.dialect, pretty=True)
+        probe_sql = None
+        limited = False
+        grouped = bool(plan.dimensions) or plan.parsed_time_grain.kind != "total"
+        snapshot = (
+            self.executor.snapshot()
+            if isinstance(self.executor, DuckDBExecutor)
+            else nullcontext(self.executor)
+        )
+        with snapshot as executor:
+            df = executor.execute(sql, expected_columns=plan.expected_columns)
+            if len(df) > plan.limit:
+                raise ExecutionError(
+                    code="OUTPUT_ROW_LIMIT_EXCEEDED",
+                    message="Executor returned more rows than the compiled query limit.",
+                    expected=plan.limit,
+                    received=len(df),
+                    repair_hint="Check whether the executor applied the compiled LIMIT.",
+                )
+            if grouped and len(df) == plan.limit:
+                # Preserve all grouping, joins and HAVING predicates. Neither
+                # the final projections nor a top-N sort affect existence.
+                ast.set("order", None)
+                ast.set("expressions", [exp.Literal.number(1)])
+                probe = ast.limit(1).offset(plan.limit)
+                probe_sql = probe.sql(dialect=self.catalog.dialect, pretty=True)
+                try:
+                    limited = not executor.execute(probe_sql).empty
+                except SemanticEngineError as exc:
+                    raise ExecutionError(
+                        code="LIMIT_PROBE_FAILED",
+                        message="Could not check whether more groups exist beyond the query limit.",
+                        details={
+                            "compiled_sql": sql, "limit_probe_sql": probe_sql, "cause": exc.to_dict(),
+                        },
+                        repair_hint=exc.repair_hint or "Check the limit probe SQL and retry the query.",
+                    ) from exc
+
+        return df, {
+            "execution_source": "semantic",
+            "query": plan.query.model_dump(mode="json"),
+            "compiled_sql": sql,
+            "business_scope": self._business_scope(plan),
+            "limit_truncated": limited,
+            "limit_probe_sql": probe_sql,
+        }
 
     def query_metrics(
         self,
@@ -381,30 +454,42 @@ class AnalysisEngine:
                 limit=limit,
             )
             plan = self.planner.plan(mq)
-            sql = self.sql_builder.build(plan)
-            df = self.executor.execute(sql, expected_columns=plan.expected_columns)
+            df, lineage = self._execute_plan(plan)
             sid = self.session_store.ensure_session(session_id)
             meta = self.session_store.save_frame(
-                sid,
-                df,
-                operation="query_metrics",
-                catalog_version=self.catalog.version_hash,
-                query=mq.model_dump(mode="json"),
-                compiled_sql=sql,
+                sid, df, operation="query_metrics", catalog_version=self.catalog.version_hash, **lineage
             )
-            return {
-                "ok": True,
-                "session_id": sid,
-                "frame_id": meta["frame_id"],
-                "catalog_version": self.catalog.version_hash,
-                "compiled_sql": sql,
-                "columns": meta["columns"],
-                "row_count": meta["row_count"],
-                "truncated": meta["row_count"] > MAX_PREVIEW_ROWS,
-                "rows": df_to_json_records(df, max_rows=MAX_PREVIEW_ROWS),
-            }
+            return frame_payload(df, meta, max_rows=MAX_PREVIEW_ROWS)
         except SemanticEngineError as exc:
-            return exc.to_dict()
+            return {
+                **exc.to_dict(),
+                "execution_source": "semantic",
+                "semantic_success": False,
+                "blocked": True,
+                "catalog_version": self.catalog.version_hash,
+            }
+        except ValidationError as exc:
+            return {
+                "ok": False, "execution_source": "semantic", "semantic_success": False,
+                "blocked": True, "code": "INVALID_QUERY", "message": str(exc),
+                "repair_hint": "Verify the requested metrics and a limit between 1 and 10000.",
+            }
+
+    @staticmethod
+    def _analysis_lineage(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "execution_source": "analysis",
+            "limit_truncated": current["limit_truncated"] or baseline["limit_truncated"],
+            "business_scope": {
+                "current": current["business_scope"],
+                "baseline": baseline["business_scope"],
+            },
+            "compiled_sql": (
+                f"-- CURRENT:\n{current['compiled_sql']}\n\n"
+                f"-- BASELINE:\n{baseline['compiled_sql']}"
+            ),
+            "parent_frame_ids": [current["frame_id"], baseline["frame_id"]],
+        }
 
     def compare_periods(
         self,
@@ -450,11 +535,8 @@ class AnalysisEngine:
             )
             cur_plan = self.planner.plan(cur_query)
             base_plan = self.planner.plan(base_query)
-            cur_sql = self.sql_builder.build(cur_plan)
-            base_sql = self.sql_builder.build(base_plan)
-
-            cur_df = self.executor.execute(cur_sql, expected_columns=cur_plan.expected_columns)
-            base_df = self.executor.execute(base_sql, expected_columns=base_plan.expected_columns)
+            cur_df, cur_lineage = self._execute_plan(cur_plan)
+            base_df, base_lineage = self._execute_plan(base_plan)
             compared_df = compare_periods_df(cur_df, base_df, dims, unique_metrics)
 
             sid = self.session_store.ensure_session(session_id)
@@ -463,16 +545,14 @@ class AnalysisEngine:
                 cur_df,
                 operation="compare_periods_current",
                 catalog_version=self.catalog.version_hash,
-                query=cur_query.model_dump(mode="json"),
-                compiled_sql=cur_sql,
+                **cur_lineage,
             )
             base_meta = self.session_store.save_frame(
                 sid,
                 base_df,
                 operation="compare_periods_baseline",
                 catalog_version=self.catalog.version_hash,
-                query=base_query.model_dump(mode="json"),
-                compiled_sql=base_sql,
+                **base_lineage,
             )
             cmp_meta = self.session_store.save_frame(
                 sid,
@@ -488,20 +568,9 @@ class AnalysisEngine:
                     "filters": filters or [],
                     "explicit_paths": paths,
                 },
-                compiled_sql=f"-- CURRENT:\n{cur_sql}\n\n-- BASELINE:\n{base_sql}",
-                parent_frame_ids=[cur_meta["frame_id"], base_meta["frame_id"]],
+                **self._analysis_lineage(cur_meta, base_meta),
             )
-            return {
-                "ok": True,
-                "session_id": sid,
-                "frame_id": cmp_meta["frame_id"],
-                "parent_frame_ids": cmp_meta["parent_frame_ids"],
-                "catalog_version": self.catalog.version_hash,
-                "columns": cmp_meta["columns"],
-                "row_count": cmp_meta["row_count"],
-                "truncated": cmp_meta["row_count"] > MAX_PREVIEW_ROWS,
-                "rows": df_to_json_records(compared_df, max_rows=MAX_PREVIEW_ROWS),
-            }
+            return frame_payload(compared_df, cmp_meta)
         except SemanticEngineError as exc:
             return exc.to_dict()
 
@@ -585,11 +654,8 @@ class AnalysisEngine:
             )
             cur_plan = self.planner.plan(cur_query)
             base_plan = self.planner.plan(base_query)
-            cur_sql = self.sql_builder.build(cur_plan)
-            base_sql = self.sql_builder.build(base_plan)
-
-            cur_df = self.executor.execute(cur_sql, expected_columns=cur_plan.expected_columns)
-            base_df = self.executor.execute(base_sql, expected_columns=base_plan.expected_columns)
+            cur_df, cur_lineage = self._execute_plan(cur_plan)
+            base_df, base_lineage = self._execute_plan(base_plan)
 
             if m_def.additivity == "additive":
                 result = compute_additive_contribution(
@@ -613,16 +679,14 @@ class AnalysisEngine:
                 cur_df,
                 operation="breakdown_current",
                 catalog_version=self.catalog.version_hash,
-                query=cur_query.model_dump(mode="json"),
-                compiled_sql=cur_sql,
+                **cur_lineage,
             )
             base_meta = self.session_store.save_frame(
                 sid,
                 base_df,
                 operation="breakdown_baseline",
                 catalog_version=self.catalog.version_hash,
-                query=base_query.model_dump(mode="json"),
-                compiled_sql=base_sql,
+                **base_lineage,
             )
             summary = {
                 "metric": result.metric,
@@ -648,23 +712,11 @@ class AnalysisEngine:
                     "filters": filters or [],
                     "explicit_paths": paths,
                 },
-                compiled_sql=f"-- CURRENT:\n{cur_sql}\n\n-- BASELINE:\n{base_sql}",
-                parent_frame_ids=[cur_meta["frame_id"], base_meta["frame_id"]],
                 summary=summary,
+                **self._analysis_lineage(cur_meta, base_meta),
             )
 
-            return {
-                "ok": True,
-                "session_id": sid,
-                "frame_id": bd_meta["frame_id"],
-                "parent_frame_ids": bd_meta["parent_frame_ids"],
-                "catalog_version": self.catalog.version_hash,
-                **summary,
-                "columns": bd_meta["columns"],
-                "row_count": bd_meta["row_count"],
-                "truncated": bd_meta["row_count"] > MAX_PREVIEW_ROWS,
-                "rows": df_to_json_records(result.df, max_rows=MAX_PREVIEW_ROWS),
-            }
+            return {**frame_payload(result.df, bd_meta), **summary}
         except SemanticEngineError as exc:
             return exc.to_dict()
 
@@ -683,6 +735,8 @@ class AnalysisEngine:
                             "frame_id": f["frame_id"],
                             "operation": f["operation"],
                             "catalog_version": f["catalog_version"],
+                            "execution_source": f.get("execution_source", "unknown"),
+                            "frame_complete": f.get("frame_complete"),
                             "row_count": f["row_count"],
                             "executed_at": f["executed_at"],
                             "parent_frame_ids": f.get("parent_frame_ids", []),
@@ -691,23 +745,8 @@ class AnalysisEngine:
                     ],
                 }
 
-            df, meta = self.session_store.load_frame(session_id, frame_id)
-            return {
-                "ok": True,
-                "session_id": session_id,
-                "frame_id": meta["frame_id"],
-                "operation": meta["operation"],
-                "catalog_version": meta["catalog_version"],
-                "executed_at": meta["executed_at"],
-                "query": meta.get("query", {}),
-                "compiled_sql": meta.get("compiled_sql"),
-                "parent_frame_ids": meta.get("parent_frame_ids", []),
-                "summary": meta.get("summary", {}),
-                "columns": meta["columns"],
-                "row_count": meta["row_count"],
-                "truncated": meta["row_count"] > MAX_PREVIEW_ROWS,
-                "rows": df_to_json_records(df, max_rows=MAX_PREVIEW_ROWS),
-            }
+            df, meta = self.session_store.load_frame(session_id, frame_id, preserve_decimal=True)
+            return frame_payload(df, meta)
         except SemanticEngineError as exc:
             return exc.to_dict()
 
@@ -748,7 +787,7 @@ class AnalysisEngine:
             time_dimension=time_dimension,
             filters=_parse_filters(filters),
             having=_parse_having(having),
-            order_by=_parse_order_by(order_by),
+            order_by=parse_order_by(order_by),
             explicit_paths=dict(explicit_paths or {}),
             limit=limit,
         )

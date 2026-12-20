@@ -13,6 +13,7 @@ from metrickite import __version__
 from metrickite.errors import SemanticEngineError, StructuredQueryError
 from metrickite.mcp_server.server import run_mcp_server
 from metrickite.modeling import profile_datasource, scaffold_ossie_yaml, verify_relationship
+from metrickite.runtime.delivery import frame_payload
 from metrickite.runtime.engine import AnalysisEngine, METRICKITE_CN_NAME, METRICKITE_VISION
 from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.session import SessionStore
@@ -264,6 +265,10 @@ def _cmd_scaffold(
 
 
 def _cmd_explain_or_query(args: argparse.Namespace) -> int:
+    blocked = (
+        {"execution_source": "semantic", "semantic_success": False, "blocked": True}
+        if args.command == "query" else {}
+    )
     try:
         metrics = _parse_csv_arg(args.metrics)
         if not metrics:
@@ -282,16 +287,19 @@ def _cmd_explain_or_query(args: argparse.Namespace) -> int:
         }
         catalog = load_catalog(Path(args.model))
     except SemanticEngineError as exc:
-        _print_json(exc.to_dict())
+        _print_json({**exc.to_dict(), **blocked})
         return 1
     except (OSError, ValueError) as exc:
-        _print_json({"ok": False, "code": "CLI_ARGUMENT_ERROR", "message": str(exc)})
+        _print_json({"ok": False, "code": "CLI_ARGUMENT_ERROR", "message": str(exc), **blocked})
         return 1
 
     if args.command == "query":
-        store = SessionStore(args.sessions_dir or ".metrickite/sessions")
-        engine = AnalysisEngine(catalog, DuckDBExecutor(args.db), store)
-        result = engine.query_metrics(**params)
+        try:
+            store = SessionStore(args.sessions_dir or ".metrickite/sessions")
+            engine = AnalysisEngine(catalog, DuckDBExecutor(args.db), store)
+            result = engine.query_metrics(**params)
+        except OSError as exc:
+            result = {"ok": False, "code": "FRAME_WRITE_FAILED", "message": str(exc), **blocked}
     else:
         with tempfile.TemporaryDirectory(prefix="metrickite_explain_") as tmp_dir:
             engine = AnalysisEngine(catalog, DuckDBExecutor(None), SessionStore(tmp_dir))
@@ -299,6 +307,25 @@ def _cmd_explain_or_query(args: argparse.Namespace) -> int:
 
     _print_json(result)
     return 0 if result.get("ok") else 1
+
+
+def _cmd_frame(args: argparse.Namespace) -> int:
+    try:
+        order_by = _parse_query_json("--order-by", args.order_by)
+        store = SessionStore(args.sessions_dir or ".metrickite/sessions")
+        df, meta = store.load_frame(args.session_id, args.frame_id, preserve_decimal=True)
+        result = frame_payload(
+            df, meta, max_rows=None, order_by=order_by,
+            amount_columns=_parse_csv_arg(args.amount_columns),
+        )
+    except SemanticEngineError as exc:
+        _print_json(exc.to_dict())
+        return 1
+    except (OSError, ValueError) as exc:
+        _print_json({"ok": False, "code": "FRAME_READ_FAILED", "message": str(exc)})
+        return 1
+    _print_json(result)
+    return 0
 
 
 def _cmd_mcp_config(
@@ -422,6 +449,20 @@ def _build_parser() -> argparse.ArgumentParser:
     query_parser.add_argument("--sessions-dir", help="Session persistence directory (default: .metrickite/sessions).")
     _add_query_common_args(query_parser)
 
+    frame_parser = subparsers.add_parser(
+        "frame", help="Read all saved rows and lineage without a model or database. Check limit_truncated."
+    )
+    frame_parser.add_argument("--sessions-dir", help="Session directory (default: .metrickite/sessions).")
+    frame_parser.add_argument("--session-id", required=True, help="Session ID returned by query.")
+    frame_parser.add_argument("--frame-id", required=True, help="Frame ID returned by query.")
+    frame_parser.add_argument(
+        "--order-by", action="append",
+        help="Sort saved rows by raw values using the same JSON clauses as query.",
+    )
+    frame_parser.add_argument(
+        "--amount-columns", help="Comma-separated numeric columns to display with separators and two decimals.",
+    )
+
     cfg_parser = subparsers.add_parser(
         "mcp-config",
         help="Print a portable JSON mcpServers configuration snippet for MCP clients.",
@@ -471,6 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.command in ("explain", "query"):
         return _cmd_explain_or_query(args)
+    if args.command == "frame":
+        return _cmd_frame(args)
     if args.command == "mcp-config":
         return _cmd_mcp_config(
             directory=args.directory,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
 import shutil
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import duckdb
 import pytest
 
+from benchmarks.fixtures import star
 from metrickite import cli, load_catalog
 from metrickite.mcp_server.server import create_mcp_server
 
@@ -250,3 +252,58 @@ def test_generated_date_roles_change_the_year_filtered_ranking(tmp_path, capsys)
         assert plan["catalog_version"] == result["catalog_version"] == catalog.version_hash
         assert plan["compiled_sql"] == result["compiled_sql"]
         assert [(row["dim_product.p_brand"], row["total_o_amount"]) for row in result["rows"]] == expected
+
+
+@pytest.mark.parametrize("pure", [False, True])
+def test_generated_model_calendar_and_saved_monthly_amounts(tmp_path, capsys, pure):
+    """Use the same generated model for planning, grouping and cold frame retrieval."""
+    db = tmp_path / "receipts.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(star(renamed=True))
+        conn.execute("ALTER TABLE receipts ADD COLUMN unit_price DECIMAL(10,2) DEFAULT 3.10")
+        expected = conn.execute("""
+            SELECT strftime(c.cl_day, '%Y-%m'), p.pr_brand, SUM(r.amount)
+            FROM receipts r
+            JOIN calendar c ON c.cl_calendar_key = r.rc_sold_calendar_key
+            JOIN product p ON p.pr_product_key = r.rc_product_key
+            WHERE c.cl_year = 1998
+            GROUP BY 1, 2 ORDER BY 1, 2 NULLS LAST
+        """).fetchall()
+
+    def run(*args):
+        rc = cli.main(list(map(str, args)))
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 0 and data["ok"], data
+        return data
+
+    model = tmp_path / "draft.yaml"
+    sessions = tmp_path / "sessions"
+    run("scaffold", db, "--output", model, *(["--pure-ossie"] if pure else []))
+    catalog = load_catalog(model, strict_ossie=True)
+    assert "total_amount" in catalog.metrics and "total_unit_price" not in catalog.metrics
+    args = [
+        "--model", model, "--metrics", "total_amount", "--dimensions", "product.pr_brand",
+        "--time-dimension", "calendar.cl_day", "--time-grain", "month",
+        "--start", "1998-01-01", "--end", "1999-01-01",
+        "--order-by", '[{"field":"time_bucket"},{"field":"product.pr_brand","nulls":"last"}]',
+    ]
+    plan = run("explain", *args)
+    page = run("query", *args, "--db", db, "--sessions-dir", sessions)
+    assert len(page["rows"]) == 50 < len(expected)
+    assert page["preview_truncated"] and not page["limit_truncated"]
+    # Only persisted data may be used for the final table.
+    model.unlink()
+    db.unlink()
+    frame = run(
+        "frame", "--sessions-dir", sessions, "--session-id", page["session_id"],
+        "--frame-id", page["frame_id"], "--amount-columns", "total_amount",
+    )
+    assert frame["result_complete"] and frame["execution_source"] == "semantic"
+    assert frame["catalog_version"] == catalog.version_hash == plan["catalog_version"]
+    assert frame["compiled_sql"] == page["compiled_sql"] == plan["compiled_sql"]
+    assert frame["business_scope"]["time_dimension"] == "calendar.cl_day"
+    rows = [
+        (row["time_bucket"][:7], row["product.pr_brand"], Decimal(row["total_amount"].replace(",", "")))
+        for row in frame["rows"]
+    ]
+    assert rows == expected

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 import pandas as pd
@@ -36,7 +37,7 @@ class SessionStore:
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def _validate_id(self, value: str, kind: str) -> str:
-        if not _SAFE_ID_RE.match(value):
+        if not _SAFE_ID_RE.fullmatch(value):
             raise ExecutionError(
                 code=f"INVALID_{kind.upper()}_ID",
                 message=f"Invalid {kind}_id '{value}'. Only [A-Za-z0-9_-] up to 64 chars allowed.",
@@ -84,6 +85,10 @@ class SessionStore:
         compiled_sql: str | None = None,
         parent_frame_ids: list[str] | None = None,
         summary: dict[str, Any] | None = None,
+        execution_source: Literal["semantic", "independent_sql", "analysis"] | None = None,
+        business_scope: dict[str, Any] | None = None,
+        limit_truncated: bool | None = None,
+        limit_probe_sql: str | None = None,
     ) -> dict[str, Any]:
         sid = self.ensure_session(session_id)
         s_dir = self._session_dir(sid)
@@ -102,6 +107,12 @@ class SessionStore:
             "catalog_version": catalog_version,
             "query": _json_sanitize(query or {}),
             "compiled_sql": compiled_sql,
+            "execution_source": execution_source or ("independent_sql" if compiled_sql else "unknown"),
+            "business_scope": _json_sanitize(business_scope or {}),
+            "query_limit": (query or {}).get("limit"),
+            "limit_probe_sql": limit_probe_sql,
+            "limit_truncated": limit_truncated,
+            "frame_complete": None if limit_truncated is None else not limit_truncated,
             "parent_frame_ids": list(parent_frame_ids or []),
             "summary": _json_sanitize(summary or {}),
             "columns": [str(c) for c in df.columns],
@@ -115,7 +126,7 @@ class SessionStore:
         return meta
 
     def load_frame(
-        self, session_id: str, frame_id: str
+        self, session_id: str, frame_id: str, *, preserve_decimal: bool = False
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
         s_dir = self._session_dir(session_id)
         if not s_dir.is_dir():
@@ -140,7 +151,26 @@ class SessionStore:
             )
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        df = pq.read_table(parquet_path).to_pandas()
+        df = pq.read_table(parquet_path).to_pandas(integer_object_nulls=True)
+        if (
+            meta.get("session_id") != session_id or meta.get("frame_id") != frame_id
+            or meta.get("row_count") != len(df) or meta.get("columns") != list(df.columns)
+        ):
+            raise ExecutionError(
+                code="FRAME_METADATA_MISMATCH",
+                message="Stored frame does not match its session metadata.",
+                repair_hint="Restore the matching Parquet and metadata files or rerun the query.",
+            )
+        # Keep legacy callers' numeric DataFrames for ordinary decimals. Delivery
+        # always reads the native values, including trailing fractional zeros.
+        if not preserve_decimal:
+            for col, dtype in df.dtypes.items():
+                if dtype != object:
+                    continue
+                values = df[col].dropna()
+                if not values.empty and isinstance(values.iloc[0], Decimal):
+                    if all(Decimal(str(float(v))) == v for v in values):
+                        df[col] = df[col].astype(float)
         return df, meta
 
     def list_frames(self, session_id: str) -> list[dict[str, Any]]:
