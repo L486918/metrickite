@@ -17,6 +17,7 @@ from sqlglot.errors import ParseError
 from metrickite.errors import ExecutionError
 from metrickite.modeling.adoption import assess_relationships
 from metrickite.modeling.naming import NamingPatterns
+from metrickite.modeling.roles import infer_table_roles
 from metrickite.runtime.executor import df_to_json_records, to_json_scalar
 
 
@@ -482,94 +483,6 @@ def _detect_string_partition_format(values: list[str]) -> tuple[str, str, str] |
     return None
 
 
-def _classify_table_role(
-    table_name: str,
-    row_count: int,
-    columns: list[dict[str, Any]],
-    candidate_pks: list[dict[str, Any]],
-    has_fk_out: bool,
-) -> tuple[str, list[str]]:
-    lower = table_name.lower()
-    reasons: list[str] = []
-    dim_score = 0
-    fact_score = 0
-
-    if lower.startswith(("dim_", "d_")):
-        dim_score += 5
-        reasons.append("dim_prefix")
-    elif lower.startswith(("fct_", "fact_", "dws_", "dwd_", "ads_", "ods_", "event_", "log_")):
-        fact_score += 5
-        reasons.append("fact_prefix")
-
-    has_time = any(c["is_time_candidate"] for c in columns)
-    if has_time:
-        fact_score += 2
-        reasons.append("has_time_column")
-
-    numeric_measures = [
-        c for c in columns
-        if c["ossie_datatype"] in ("Integer", "Decimal", "Float")
-        and not c["is_key_like"]
-        and not c["is_time_candidate"]
-    ]
-    if numeric_measures:
-        fact_score += 1
-        reasons.append("has_numeric_measures")
-
-    has_single_pk = any(len(pk["columns"]) == 1 for pk in candidate_pks)
-    has_only_composite_pk = bool(candidate_pks) and not has_single_pk
-    if has_only_composite_pk:
-        fact_score += 2
-        reasons.append("composite_primary_key")
-    elif has_single_pk:
-        dim_score += 1
-        reasons.append("single_pk")
-        if not has_time:
-            dim_score += 2
-            reasons.append("no_time_column")
-
-    if has_fk_out:
-        fact_score += 1
-        reasons.append("outgoing_fk")
-
-    if fact_score >= dim_score:
-        return "fact", reasons or ["default_fact"]
-    return "dim", reasons
-
-
-def _refine_roles_from_edges(
-    tables_by_name: dict[str, dict[str, Any]],
-    raw_edges: list[dict[str, Any]],
-) -> None:
-    """Use verified many-to-one keys, even when only a small part of a lookup is used."""
-    in_many_to_one: set[str] = set()
-    for edge in raw_edges:
-        verification = edge["verification"]
-        # A calendar may cover decades while the source only covers a month.
-        # Neither table size nor containment in a truncated sample proves a role.
-        if (
-            verification
-            and verification["verification_status"] == "passed"
-            and edge["cardinality"] == "ManyToOne"
-            and (
-                edge["name_score"] >= 0.55
-                or edge["is_declared_fk"]
-                or edge["has_sql_hint"]
-            )
-        ):
-            in_many_to_one.add(edge["to_table"])
-
-    for t_name in in_many_to_one:
-        tbl = tables_by_name[t_name]
-        lower = t_name.lower()
-        if lower.startswith(("fct_", "fact_", "dws_", "dwd_", "ads_", "ods_")):
-            continue
-        has_single_pk = any(len(pk["columns"]) == 1 for pk in tbl["candidate_primary_keys"])
-        if tbl["role_hint"] == "fact" and has_single_pk:
-            tbl["role_hint"] = "dim"
-            tbl["role_reasons"].append("targeted_by_many_to_one_fk")
-
-
 def _discover_relationships(
     conn: duckdb.DuckDBPyConnection,
     specs_by_name: dict[str, _TableSpec],
@@ -795,14 +708,14 @@ def _discover_relationships(
                     }
                 )
 
-    _refine_roles_from_edges(tables_by_name, raw_candidates)
+    infer_table_roles(tables_by_name, declared_constraints, raw_candidates)
 
     # Score every surviving candidate using updated table role hints
     scored: list[dict[str, Any]] = []
     for cand in raw_candidates:
         from_role = tables_by_name[cand["from_table"]]["role_hint"]
         to_role = tables_by_name[cand["to_table"]]["role_hint"]
-        gate3_compatible = to_role == "dim"
+        gate3_compatible = from_role in ("fact", "dim") and to_role == "dim"
 
         verification = cand["verification"] or {}
         full_containment = verification.get("containment")
@@ -828,7 +741,9 @@ def _discover_relationships(
             signals.append("dbt_lineage_join")
         if cand["orphan_distinct_sampled"] > 0:
             signals.append(f"orphan_keys_sampled={cand['orphan_distinct_sampled']}")
-        if not gate3_compatible:
+        if from_role == "unknown":
+            signals.append("source_role_unknown")
+        if to_role != "dim":
             signals.append("target_not_dim_gate3_incompatible")
         if full_containment is None or verification.get("adoption") == "rejected":
             gate3_compatible = False
@@ -944,6 +859,21 @@ def _build_clarification_questions(
     """Generate actionable multiple-choice clarification questions with recommended defaults."""
     questions: list[dict[str, Any]] = []
     q_idx = 1
+
+    for tbl in tables:
+        if tbl["role_hint"] == "unknown":
+            defer = "暂不纳入草稿，先核对每一行代表什么"
+            questions.append({
+                "id": f"q_{q_idx}",
+                "category": "table_role",
+                "table": tbl["name"],
+                "field": None,
+                "question": f"表 `{tbl['name']}` 的角色尚未确定。每行代表一笔事件、一次快照，还是一个实体？",
+                "options": [defer, "事实表，记录事件或快照", "维表，描述实体"],
+                "recommended_option": defer,
+                "evidence": tbl["role_reasons"],
+            })
+            q_idx += 1
 
     # 1. Status/dirty enum filter clarification
     for tbl in tables:
@@ -1323,17 +1253,10 @@ def profile_datasource(
             sample_df = conn.execute(f"SELECT * FROM {spec.query_ref} LIMIT 3").df()
             sample_rows = df_to_json_records(sample_df, max_rows=3)
 
-            has_fk_out = bool(declared_constraints[spec.logical_name]["foreign_keys"])
-            role_hint, role_reasons = _classify_table_role(
-                spec.logical_name, row_count, columns_out, cand_pks, has_fk_out
-            )
-
             tbl_entry = {
                 "name": spec.logical_name,
                 "source": spec.source,
                 "row_count": row_count,
-                "role_hint": role_hint,
-                "role_reasons": role_reasons,
                 "candidate_primary_keys": cand_pks,
                 "columns": columns_out,
                 "sample_rows": sample_rows,

@@ -6,6 +6,33 @@ import duckdb
 import pytest
 
 from metrickite import profile_datasource, scaffold_ossie_model
+from metrickite.errors import SemanticValidationError
+
+
+@pytest.mark.parametrize("pure", [True, False])
+def test_scaffold_does_not_assign_a_role_by_table_size(tmp_path, pure):
+    db = tmp_path / "unknown.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""
+            CREATE TABLE dim_tier (id INTEGER PRIMARY KEY, label VARCHAR);
+            INSERT INTO dim_tier VALUES (1, 'basic'), (2, 'pro');
+            CREATE TABLE mystery AS SELECT i % 7 AS x FROM range(1000) t(i);
+        """)
+    report = profile_datasource(db)
+    assert {t["name"]: t["role_hint"] for t in report["tables"]} == {
+        "dim_tier": "dim", "mystery": "unknown"
+    }
+    with pytest.raises(SemanticValidationError) as exc:
+        scaffold_ossie_model(report, pure_ossie=pure)
+    assert exc.value.code == "NO_FACT_DATASET"
+    assert exc.value.repair_hint
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE fact_orders AS SELECT 1 AS order_id, 1.25 AS amount")
+    report = profile_datasource(db)
+    draft = scaffold_ossie_model(report, pure_ossie=pure)
+    assert {ds["name"] for ds in draft["datasets"]} == {"dim_tier", "fact_orders"}
+    deferred = [q["table"] for q in report["clarification_questions"] if q["category"] == "table_role"]
+    assert deferred == ["mystery"]
 
 
 def _candidate(profile, source, column, target, key):

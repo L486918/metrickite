@@ -11,6 +11,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 import yaml
 
+from metrickite.errors import SemanticValidationError
 from metrickite.modeling.adoption import assess_relationships
 from metrickite.semantic.ossie_validator import (
     METRICKITE_EXT_VERSION,
@@ -111,16 +112,17 @@ def scaffold_ossie_model(
     ]
     pair_counts = Counter((r["from_table"], r["to_table"]) for r in chosen_rels)
 
-    # Only non-targets can be promoted when no fact table was identified.
-    dim_targets = {r["to_table"] for r in chosen_rels}
-    dataset_kinds = {
-        t["name"]: "fact" if t.get("role_hint") == "fact" else "dim" for t in tables
-    }
-    if not any(kind == "fact" for kind in dataset_kinds.values()):
-        non_targets = [t for t in tables if t["name"] not in dim_targets]
-        pool = non_targets or tables
-        chosen_fact = max(pool, key=lambda t: (t.get("row_count", 0), t["name"]))
-        dataset_kinds[chosen_fact["name"]] = "fact"
+    # The engine requires a metric root. Row count cannot resolve a missing
+    # fact, and an unresolved table must not silently become a dimension.
+    tables = [t for t in tables if t.get("role_hint") in ("fact", "dim")]
+    dataset_kinds = {t["name"]: t["role_hint"] for t in tables}
+    if "fact" not in dataset_kinds.values():
+        raise SemanticValidationError(
+            code="NO_FACT_DATASET",
+            message="No fact table could be identified for the generated metrics.",
+            candidates=list(tables_by_name),
+            repair_hint="Review the table roles in the profile and confirm a fact table before scaffolding.",
+        )
 
     # Assign unique names to relationships.
     used_rel_names: set[str] = set()

@@ -11,7 +11,7 @@ _Tables = dict[str, dict[str, Any]]
 _Columns = dict[tuple[str, str], dict[str, Any]]
 
 
-def _semantic_support(edge: _Edge) -> list[str]:
+def semantic_support(edge: _Edge) -> list[str]:
     """Only concrete provenance or a resolved name can establish business meaning."""
     support = []
     if edge.get("is_declared_fk") is True:
@@ -48,7 +48,7 @@ def _structural_issues(edge: _Edge, tables: _Tables, columns: _Columns) -> list[
         issues.append("dimension_cycle")
     if edge.get("is_composite_fk_part") and not edge.get("is_declared_fk"):
         issues.append("incomplete_foreign_key")
-    if source.get("role_hint") not in ("fact", "dim") or target.get("role_hint") != "dim":
+    if target.get("role_hint") == "fact":
         issues.append("target_not_dimension")
     if edge.get("cardinality") not in ("ManyToOne", "OneToOne"):
         issues.append("unsafe_cardinality")
@@ -135,6 +135,8 @@ def _next_step(edge: _Edge) -> str:
         return "复核表角色，事实表之间应通过共享维度对齐。"
     if edge["adoption"] == "ambiguous":
         return "核对各目标的业务含义及关联依据，消除互斥解释后重新探查。"
+    if "target_role_unknown" in issues or "source_role_unknown" in issues:
+        return "核对两端的一行代表什么，补充键声明或实际关联 SQL 后复核表角色。"
     if "unmatched_source_keys" in issues:
         return "核查非空孤儿键并修复缺失映射，再做全量复核。"
     if "insufficient_semantic_evidence" in issues or "entity_mismatch" in issues:
@@ -150,7 +152,7 @@ def assess_relationships(tables: _Tables, candidates: list[_Edge]) -> list[_Edge
     for candidate in candidates:
         edge = dict(candidate)
         check = edge.get("verification") or {}
-        support = _semantic_support(edge)
+        support = semantic_support(edge)
         grounded = bool(support)
         if edge.get("is_composite_fk_part"):
             support.append("declared_composite_fk_part")
@@ -158,6 +160,12 @@ def assess_relationships(tables: _Tables, candidates: list[_Edge]) -> list[_Edge
         unresolved = "ambiguous_target" in conflicts and not grounded
         issues = _structural_issues(edge, tables, columns)
         rejected = bool(issues)
+        # Missing role evidence warrants review, not a structural rejection.
+        if not rejected:
+            if tables[edge["from_table"]].get("role_hint") not in ("fact", "dim"):
+                issues.append("source_role_unknown")
+            if tables[edge["to_table"]].get("role_hint") != "dim":
+                issues.append("target_role_unknown")
         issues.extend(check.get("reasons") or [])
         if edge.get("matched_distinct"):
             support.append("sample_overlap")
