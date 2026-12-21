@@ -645,7 +645,7 @@ def create_mcp_server(
             "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS if not policy.restricted),
         ]
         payload["audit_tools"] = ["audit_model", "reconcile_metric"]
-        payload["trace_tools"] = ["start_trace", "record_trace_events", "finish_trace", "inspect_trace", "trace_value", "list_traces", "get_frame"]
+        payload["trace_tools"] = ["start_trace", "record_trace_events", "finish_trace", "inspect_trace", "verify_claim", "trace_value", "list_traces", "get_frame"]
         payload["audit_limits"] = acceptance.LIMITS
         return json.dumps(payload, ensure_ascii=False, indent=2)
 

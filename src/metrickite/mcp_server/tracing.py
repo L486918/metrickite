@@ -126,6 +126,14 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         except SemanticEngineError as exc:
             return exc.to_dict()
 
+    @mcp.tool()
+    def verify_claim(trace_id: str, claim_id: str, verification_scope: str = "full") -> dict[str, Any]:
+        """Check stored evidence and record a new run. Scope is raw_value, calculation, display or full."""
+        try:
+            return store.verify_claim(trace_id, claim_id, verification_scope)
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+
     @mcp.tool(annotations={"readOnlyHint": True})
     def trace_value(
         trace_id: str | None = None, binding_id: str | None = None, claim_id: str | None = None,

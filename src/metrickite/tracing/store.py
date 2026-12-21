@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history, retention
+from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history, retention, verification
 from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
@@ -160,7 +160,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA + verification.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -378,6 +378,20 @@ class TraceStore:
         with self._transaction(write=True) as db:
             _lookup(db, trace_id)
             return protocol.record(db, self.policy, trace_id, events, batch_id)
+
+    def verify_claim(self, trace_id, claim_id, verification_scope="full"):
+        tid = normalize_id(trace_id)
+        with self._transaction(write=True) as db:
+            summary = _summary(db, _lookup(db, tid), self.policy, include_ids=False)
+            trace = conclusions.lookup(db, self.policy, self.sessions, summary, claim_id=claim_id)
+            if "claim" not in trace:
+                raise StructuredQueryError("CLAIM_UNAVAILABLE", "The claim is unavailable for verification.")
+
+            def read(ref):
+                origin = frames.resolve(db, ref)
+                return conclusions.load(origin, self.policy, self.sessions), json.loads(origin["metadata"])
+
+            return verification.verify(db, trace, verification_scope, read)
 
     def trace_value(self, trace_id=None, binding_id=None, claim_id=None, **filters):
         with self._transaction(write=False) as db:

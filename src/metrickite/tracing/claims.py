@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from metrickite.errors import SemanticEngineError, StructuredQueryError
-from metrickite.tracing import artifacts, frames, queries, transforms
+from metrickite.tracing import artifacts, frames, queries, transforms, verification
 from metrickite.tracing.events import protected
 
 SCHEMA = """
@@ -105,6 +105,7 @@ def items(db, policy, tid):
         item = visible(policy, kind, json.loads(row["details"]))
         if kind == "claims":
             item["verification_status"] = "unverified"
+            verification.current(db, policy, tid, item)
         result[kind].append(item)
     return result
 

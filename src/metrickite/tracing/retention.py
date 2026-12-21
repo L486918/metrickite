@@ -101,11 +101,12 @@ def purge(store, rules, *, now=None):
                 db.execute("UPDATE events SET metadata=NULL WHERE trace_id=?", (tid,))
                 db.execute("""UPDATE claim_items SET details=json_remove(details,'$.statement','$.location',
                               '$.display_value','$.metadata') WHERE trace_id=?""", (tid,))
+                db.execute("DELETE FROM verification_runs WHERE trace_id=?", (tid,))
                 mark("conversation", tid)
             if forget:
                 db.execute("DELETE FROM event_receipts WHERE event_id IN (SELECT event_id FROM events WHERE trace_id=?)",
                            (tid,))
-                for table in ("events", "event_batches", "transformations", "claim_items"):
+                for table in ("events", "event_batches", "transformations", "claim_items", "verification_runs"):
                     db.execute(f"DELETE FROM {table} WHERE trace_id=?", (tid,))
                 db.execute("DELETE FROM sql_executions WHERE call_id IN (SELECT call_id FROM calls WHERE trace_id=?)",
                            (tid,))

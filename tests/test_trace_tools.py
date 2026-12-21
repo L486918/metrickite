@@ -16,7 +16,7 @@ def test_all_tools_and_call_statistics(tmp_path, model_yaml_path, warehouse_db, 
 
     async def run():
         async with Client(server(tmp_path, TracePolicy())) as client:
-            management = {"start_trace", "record_trace_events", "inspect_trace", "trace_value", "list_traces", "finish_trace"}
+            management = {"start_trace", "record_trace_events", "inspect_trace", "verify_claim", "trace_value", "list_traces", "finish_trace"}
             tools = await client.list_tools()
             for tool in tools:
                 schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
