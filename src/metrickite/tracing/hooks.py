@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS host_turns (
 );
 """
 HOSTS = {"codex": ("UserPromptSubmit", "PostToolUse", "Interrupt", "Stop", "SessionEnd")}
+HOSTS["claude"] = HOSTS["codex"] + ("PostToolUseFailure", "StopFailure")
 FIELDS = {"question", "clarifications", "calls", "answer"}
 PREFIX = re.compile(r"^\[mk:([A-Za-z0-9_-]{1,64})\]\s+(.+)$", re.S)
 MANAGEMENT = {"start_trace", "finish_trace", "inspect_trace", "list_traces", "record_trace_events",
@@ -30,6 +31,8 @@ MANAGEMENT = {"start_trace", "finish_trace", "inspect_trace", "list_traces", "re
 
 
 def tool_result(raw):
+    if isinstance(raw, list):
+        raw = {"content": raw}
     if not isinstance(raw, dict):
         return {}
     structured = raw.get("structuredContent") or raw.get("structured_content")
@@ -52,8 +55,9 @@ def capture(store, host, packet, grants):
     """A tagged prompt authorizes only this turn. Reuse the tag for a clarification."""
     sid, turn = packet.get("session_id"), packet.get("turn_id")
     event = packet.get("hook_event_name")
+    nested = bool(packet.get("agent_id"))
     if (not grants or not grants <= FIELDS or event not in HOSTS[host] or not isinstance(sid, str)
-            or not sid or packet.get("agent_id")):
+            or not sid or (nested and not (host == "claude" and event == "PostToolUse"))):
         return {}
     session_key = fingerprint([host, sid])
     if event == "SessionEnd" and not turn and store.path.exists():
@@ -63,6 +67,28 @@ def capture(store, host, packet, grants):
         for active in turns:
             capture(store, host, {**packet, "turn_id": active[0]}, grants)
         return {}
+    if host == "claude":
+        # Some versions omit the turn on Stop and PostToolUse. A session alone is
+        # insufficient if two tagged turns are open. Nested tools need explicit scope.
+        if event == "UserPromptSubmit":
+            if not PREFIX.fullmatch(packet.get("prompt") or ""):
+                if store.path.exists():
+                    capture(store, host, {"session_id": sid, "hook_event_name": "SessionEnd"}, grants)
+                return {}
+            turn = turn or fingerprint([session_key, packet["prompt"], packet.get("prompt_id")])
+        elif not turn or nested:
+            if not store.path.exists():
+                return {}
+            explicit = ((packet.get("tool_input") or {}).get("trace_context") or {}).get("trace_id")
+            if nested and not explicit:
+                return {}
+            with store._transaction(write=True) as db:
+                candidates = list(db.execute("""SELECT turn_id FROM host_turns WHERE session_key=?
+                    AND (closed=0 OR ? IS NOT NULL) AND (? IS NULL OR trace_id=?) AND (? IS NULL OR turn_id=?)""",
+                    (session_key, explicit, explicit, explicit, turn, turn)))
+            if len(candidates) != 1:
+                return {}
+            turn = candidates[0][0]
     if not isinstance(turn, str) or not turn:
         return {}
     route = fingerprint([host, sid, turn])
@@ -97,7 +123,7 @@ def capture(store, host, packet, grants):
     if not row:
         return {}
     tid = row["trace_id"]
-    if event == "PostToolUse":
+    if event in ("PostToolUse", "PostToolUseFailure"):
         tool = packet.get("tool_name", "")
         if "calls" not in grants or not tool.startswith("mcp__metrickite__") or tool.split("__")[-1] in MANAGEMENT:
             return {}
@@ -114,12 +140,12 @@ def capture(store, host, packet, grants):
             report(store, tid, turn, "trace.call_linked", payload, cid)
         except SemanticEngineError:
             report(store, tid, turn, "host.gap", {"reason": "unresolved_call"}, cid)
-    elif event in ("Stop", "Interrupt", "SessionEnd"):
+    elif event in ("Stop", "StopFailure", "Interrupt", "SessionEnd"):
         answer = packet.get("last_assistant_message")
         if event == "Stop" and isinstance(answer, str) and answer.strip() and "answer" in grants:
             report(store, tid, turn, "agent.answer", {"answer_status": "delivered", "answer": answer})
         if not row["closed"]:
-            status = "completed" if event == "Stop" else "interrupted"
+            status = {"Stop": "completed", "StopFailure": "failed"}.get(event, "interrupted")
             if store.inspect(tid)["status"] in {"running", "waiting_for_user"}:
                 store.transition(TraceContext(tid, turn_id=turn), status)
             with store._transaction(write=True) as db:
