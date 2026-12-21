@@ -28,6 +28,13 @@ def coverage(db, policy, result, records, sessions=None, *, check_files=False):
         "claim_evidence": captured if records["evidence"] else na,
         "answer_bindings": captured if records["bindings"] else na,
     }
+    if "host.gap" in types:
+        gaps.add("tool_calls")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='host_turns'").fetchone():
+        turn = db.execute("SELECT turn_id FROM host_turns WHERE trace_id=? ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone()
+        if turn and not any(a.get("turn_id") == turn[0] and a["answer_status"] == "delivered"
+                            for a in result["answers"]):
+            gaps.update(("final_answer", "answer_bindings"))
     if "agent.clarification" in types and "user.clarification" not in types:
         gaps.add("clarifications")
     if queried and (policy.sql != "raw" or policy.arguments != "raw"):

@@ -67,6 +67,10 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
         if not _text(data.get(field)):
             raise _invalid(f"Provide a nonempty {field}.")
         allowed = {field}
+    elif kind == "host.gap":
+        allowed = {"reason"}
+        if not _text(data.get("reason")):
+            raise _invalid("Provide a reason.")
     elif kind == "agent.answer":
         allowed = {"answer", "answer_status"}
         if not _text(data.get("answer")) or data.setdefault("answer_status", "proposed") not in ("proposed", "delivered"):
@@ -117,6 +121,8 @@ def _normalize(trace_id: str, raw: dict[str, Any], source: str) -> dict[str, Any
     version = raw.get("schema_version")
     if not _text(version) or not re.fullmatch(r"1\.[0-9]+", version):
         raise StructuredQueryError("UNSUPPORTED_EVENT_VERSION", "Expected schema_version 1.x.")
+    if source != "host" and raw["event_type"] == "host.gap":
+        raise _invalid("Host observations are reserved.")
     if raw.get("source", source) != source or set(raw) - _FIELDS:
         raise _invalid("Only agent events may be reported on this channel.")
     if "trace_id" in raw and (not _text(raw["trace_id"]) or normalize_id(raw["trace_id"]) != trace_id):

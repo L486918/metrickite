@@ -160,7 +160,8 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA + verification.SCHEMA)
+                    from metrickite.tracing.hooks import SCHEMA as HOST_SCHEMA
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA + verification.SCHEMA + HOST_SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db

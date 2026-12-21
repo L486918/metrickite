@@ -108,6 +108,7 @@ def purge(store, rules, *, now=None):
                            (tid,))
                 for table in ("events", "event_batches", "transformations", "claim_items", "verification_runs"):
                     db.execute(f"DELETE FROM {table} WHERE trace_id=?", (tid,))
+                db.execute("DELETE FROM host_turns WHERE trace_id=?", (tid,))
                 db.execute("DELETE FROM sql_executions WHERE call_id IN (SELECT call_id FROM calls WHERE trace_id=?)",
                            (tid,))
                 db.execute("UPDATE traces SET attributes='{}',status='expired',started_at='',ended_at=NULL WHERE trace_id=?",
