@@ -48,6 +48,7 @@ def test_mcp_closed_loop_investigation(
                 "breakdown_contribution",
                 "inspect_session",
                 "start_trace",
+                "record_trace_events",
                 "finish_trace",
                 "inspect_trace",
                 "get_frame",

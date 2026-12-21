@@ -11,6 +11,7 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, StructuredQueryError
+from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
 from metrickite.tracing.policy import TracePolicy, fingerprint
 
@@ -88,7 +89,7 @@ def _event(
     )
 
 
-def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *, timeline: bool = False) -> dict[str, Any]:
+def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *, include_ids: bool = True) -> dict[str, Any]:
     result = dict(trace)
     result.update(json.loads(result.pop("attributes")))
     result.pop("_creation_hash", None)
@@ -100,20 +101,12 @@ def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *,
     ).fetchone()
     result["question"] = json.loads(question["payload"])["question"] if question else None
     result["question"] = policy.protect("question", result["question"])
-    result["event_ids"] = [
-        row["event_id"] for row in db.execute(
-            "SELECT event_id FROM events WHERE trace_id = ? ORDER BY sequence_no", scope,
-        )
-    ]
-    if timeline:
-        result["events"] = [
-            {**dict(row), "payload": json.loads(row["payload"]),
-             "metadata": json.loads(row["metadata"]) if row["metadata"] else None}
-            for row in db.execute("SELECT * FROM events WHERE trace_id = ? ORDER BY sequence_no", scope)
+    if include_ids:
+        result["event_ids"] = [
+            row["event_id"] for row in db.execute(
+                "SELECT event_id FROM events WHERE trace_id = ? ORDER BY sequence_no", scope,
+            )
         ]
-        for event in result["events"]:
-            if event["event_type"] == "user.question":
-                event["payload"]["question"] = policy.protect("question", event["payload"].get("question"))
     missing = [] if result["question"] else ["user_question"]
     if trace["status"] == "completed":
         missing.append("final_answer")
@@ -145,7 +138,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -223,9 +216,20 @@ class TraceStore:
             _event(db, trace, event_type, {"from": old, "status": status, "turn_id": context.turn_id}, now)
             return _summary(db, _lookup(db, context.trace_id), self.policy)
 
-    def inspect(self, trace_id: str, view: str = "summary") -> dict[str, Any]:
-        if view not in {"summary", "timeline"}:
-            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary or timeline.")
+    def record_events(
+        self, trace_id: str, events: list[dict[str, Any]], batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        trace_id = normalize_id(trace_id)
+        with self._transaction(write=True) as db:
+            _lookup(db, trace_id)
+            return protocol.record(db, self.policy, trace_id, events, batch_id)
+
+    def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
+        if view not in {"summary", "timeline", "decisions"}:
+            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline or decisions.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
-            return _summary(db, _lookup(db, trace_id), self.policy, timeline=view == "timeline")
+            result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
+            if view != "summary":
+                result.update(protocol.timeline(db, self.policy, trace_id, view, **filters))
+            return result

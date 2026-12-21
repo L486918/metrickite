@@ -61,10 +61,40 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         except SemanticEngineError as exc:
             return exc.to_dict()
 
-    @mcp.tool(annotations={"readOnlyHint": True})
-    def inspect_trace(trace_id: str, view: str = "summary") -> dict[str, Any]:
-        """Read a persisted analysis summary or its timeline without running a business query."""
+    @mcp.tool()
+    def record_trace_events(
+        trace_id: str, events: list[Any], batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Append an atomic ordered batch, including late events on ended analyses.
+
+        Each needs schema_version="1.0", event_id, event_type, occurred_at (ISO with
+        offset), payload. Use text for user.question, agent.clarification, user.clarification,
+        agent.intent or agent.assumption. For agent.decision send choice, rationale,
+        basis (user_confirmation, model_definition, enterprise_policy, historical_analysis
+        or agent_assumption), and confirmation_event_id for user_confirmation.
+        Optional event_refs refer to earlier events. For corrections use a new event_id
+        and top-level correction_of. The source is always agent.
+        """
         try:
-            return store.inspect(trace_id, view)
+            return store.record_events(trace_id, events, batch_id)
+        except SemanticEngineError as exc:
+            return {**exc.to_dict(), "committed": False, "batch_id": batch_id, "written": [], "existing": [],
+                    "rejected": [{"code": exc.code, **exc.details}]}
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def inspect_trace(
+        trace_id: str, view: str = "summary", event_type: str | None = None,
+        start_time: str | None = None, end_time: str | None = None,
+        call_id: str | None = None, span_id: str | None = None,
+        page_size: int = 100, cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Read summary, timeline or decisions. Filter events by [start_time, end_time),
+        type, call or span. Repeat filters with next_cursor. Order follows ingestion sequence.
+        """
+        try:
+            return store.inspect(
+                trace_id, view, event_type=event_type, start_time=start_time, end_time=end_time,
+                call_id=call_id, span_id=span_id, page_size=page_size, cursor=cursor,
+            )
         except SemanticEngineError as exc:
             return exc.to_dict()
