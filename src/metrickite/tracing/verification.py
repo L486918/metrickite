@@ -68,6 +68,8 @@ def current(db, policy, tid, claim):
 
 def calculate(trace, checks, read):
     kind = trace["claim"].get("claim_type")
+    if kind in {"aggregate", "sum", "arithmetic", "ratio", "growth", "yoy", "unit_convert", "derived"}:
+        return derived(trace, checks)
     if kind not in ("amount", "value", "number"):
         raise Unsupported("claim_type")
     if len(trace["evidence"]) != 1:
@@ -126,3 +128,112 @@ def verify(db, trace, scope, read):
     db.execute("INSERT INTO verification_runs VALUES (?,?,?,?)",
                (result["run_id"], result["trace_id"], result["claim_id"], json.dumps(result)))
     return {"ok": True, **result}
+
+
+def derived(trace, checks):
+    """Consume evidence in declared input order, checking the graph against the submitted formula."""
+    from datetime import date
+    import operator
+
+    graph = trace["transformations"]
+    if not graph:
+        raise Incomplete("transformation_required")
+    values = {}
+    evidence = trace["evidence"]
+    used = set()
+    for step in graph:
+        op, params = step["operation"], step.get("parameters", {})
+        if op == "custom":
+            raise Unsupported("custom")
+        ordered = []
+        ids = params.get("evidence_ids")
+        if ids is not None and (not isinstance(ids, list) or len(ids) != len(step["inputs"])):
+            raise Incomplete("input_mapping")
+        for index, part in enumerate(step["inputs"]):
+            field, key = next(iter(part.items()))
+            if field in {"transform_id", "output_id"}:
+                if (field, key) not in values:
+                    raise Incomplete("missing_intermediate")
+                ordered.append(values[field, key])
+                continue
+            if field != "frame_ref_id":
+                raise Unsupported("requires_cell_references")
+            sources = [e for e in evidence if e.get("frame_ref_id") == key
+                       and (ids is None or e["evidence_id"] == ids[index])]
+            if len(sources) != 1 or len(sources[0].get("cells", {})) != 1:
+                raise Incomplete("ambiguous_input")
+            e = sources[0]
+            unit = e.get("unit")
+            if not unit:
+                raise Incomplete("input_unit")
+            used.add(e["evidence_id"])
+            raw = next(iter(e["cells"].values()))
+            if raw is None:
+                if step.get("null_policy") == "zero":
+                    raw = 0
+                elif step.get("null_policy") == "exclude" and op == "aggregate":
+                    continue
+                else:
+                    raise Incomplete("null_input")
+            ordered.append((number(raw), unit))
+        if not ordered or len({u for _, u in ordered}) != 1:
+            raise Incomplete("missing_or_incompatible_units")
+        args, unit = [x for x, _ in ordered], ordered[0][1]
+        if op == "aggregate" and params.get("function") == "sum":
+            result = sum(args)
+        elif op in {"ratio", "compare", "arithmetic"}:
+            if len(args) != 2:
+                raise Incomplete("two_inputs_required")
+            a, b = args
+            formula = params.get("formula")
+            if op == "arithmetic":
+                functions = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
+                if formula not in functions:
+                    raise Unsupported("arithmetic_formula")
+                if formula == "*":
+                    unit += "*" + unit
+                if formula == "/":
+                    if not b:
+                        raise Incomplete("zero_denominator")
+                    unit = "ratio"
+                result = functions[formula](a, b)
+            else:
+                if not b:
+                    raise Incomplete("zero_denominator")
+                if op == "ratio" and formula == "numerator/denominator":
+                    result = a / b
+                elif op == "compare" and formula in ("yoy", "growth"):
+                    try:
+                        current_period = date.fromisoformat(params["current_period"])
+                        baseline = date.fromisoformat(params["baseline_period"])
+                    except (ValueError, TypeError, KeyError) as exc:
+                        raise Incomplete("period_definition") from exc
+                    if (current_period <= baseline or not params.get("grain") or
+                            (formula == "yoy" and (current_period.year != baseline.year + 1 or
+                             current_period.timetuple()[1:3] != baseline.timetuple()[1:3]))):
+                        raise Incomplete("incompatible_periods")
+                    result = (a - b) / b
+                else:
+                    raise Unsupported("ratio_or_comparison_rule")
+                unit = "ratio"
+        elif op == "unit_convert" and len(args) == 1:
+            target = params.get("target_unit")
+            scales = {"CNY": Decimal(1), "元": Decimal(1), "万元": Decimal(10000), "亿元": Decimal(10)**8}
+            if unit not in scales or target not in scales:
+                raise Unsupported("unit_conversion")
+            factor = scales[unit] / scales[target]
+            if "factor" in params and number(params["factor"]) != factor:
+                checks.append({"check": "conversion_factor", "expected": str(factor), "passed": False})
+            result, unit = args[0] * factor, target
+        elif op == "round" and len(args) == 1:
+            result = rounded(args[0], step.get("precision"), step.get("rounding"))
+        else:
+            raise Unsupported("operation")
+        values["transform_id", step["transform_id"]] = values["output_id", step["output_id"]] = (result, unit)
+        checks.append({"check": op, "transform_id": step["transform_id"], "inputs": list(map(str, args)),
+                       "result": str(result), "unit": unit, "passed": True})
+    if used != {e["evidence_id"] for e in evidence if e.get("frame_ref_id")}:
+        raise Incomplete("unmapped_inputs")
+    if trace["claim"].get("unit") != unit:
+        checks.append({"check": "output_unit", "expected": unit, "passed": False})
+    return result
