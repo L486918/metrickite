@@ -58,6 +58,8 @@ def resolve(db: sqlite3.Connection, context: TraceContext) -> str:
     parent = context.parent_span_id or trace[0]
     # External parents may be absent locally. A known span must belong to this trace.
     row = db.execute("SELECT trace_id FROM spans WHERE span_id = ?", (parent,)).fetchone()
+    from metrickite.tracing.retention import require_active
+    require_active(db, "metadata", context.trace_id)
     if row and row[0] != context.trace_id:
         raise StructuredQueryError("INVALID_PARENT_SPAN", "Parent span unavailable in this trace.")
     return parent

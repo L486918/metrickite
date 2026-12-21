@@ -48,6 +48,8 @@ def _now() -> str:
 
 
 def resolve(db: sqlite3.Connection, ref: str) -> sqlite3.Row:
+    from metrickite.tracing.retention import require_active
+    require_active(db, "frame", ref)
     row = db.execute(
         """SELECT f.*,s.directory FROM frame_refs f LEFT JOIN frame_stores s USING(store_id)
            WHERE f.frame_ref_id=?""", (ref,),

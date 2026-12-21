@@ -191,6 +191,9 @@ def record(
             if kind == "trace.call_linked":
                 from metrickite.tracing.calls import link
                 link(db, event)
+            from metrickite.tracing.retention import require_active
+            if kind in _TEXT_FIELDS or kind in {"agent.answer", "agent.decision"}:
+                require_active(db, "conversation", trace_id)
             _check_links(db, event)
             payload = protected(policy, kind, event["payload"])
             if kind == "agent.transform":

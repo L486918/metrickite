@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history
+from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history, retention
 from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
@@ -72,6 +72,7 @@ def _json(value: Any) -> str:
 
 
 def _lookup(db: sqlite3.Connection, trace_id: str) -> sqlite3.Row:
+    retention.require_active(db, "metadata", trace_id)
     row = db.execute("SELECT * FROM traces WHERE trace_id = ?", (trace_id,)).fetchone()
     if row is None:
         raise StructuredQueryError("TRACE_NOT_FOUND", "Trace unavailable in this trace store.")
@@ -159,7 +160,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -189,6 +190,7 @@ class TraceStore:
         with self._transaction(write=True) as db:
             previous = db.execute("SELECT * FROM traces WHERE trace_id = ?", (context.trace_id,)).fetchone()
             if previous:
+                retention.require_active(db, "metadata", context.trace_id)
                 summary = _summary(db, previous, self.policy)
                 prior = json.loads(previous["attributes"])
                 old_hash = prior.get("_creation_hash") or fingerprint([prior, summary["question"]])

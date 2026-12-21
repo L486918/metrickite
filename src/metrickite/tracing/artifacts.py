@@ -48,7 +48,7 @@ def save(db, policy, tid, data, call_id=None, content=None):
     digest = hashlib.sha256(content).hexdigest()
     if db.execute("SELECT 1 FROM artifacts WHERE artifact_id=?", (aid,)).fetchone():
         raise StructuredQueryError("ARTIFACT_CONFLICT", "Use a new ID for a new artifact version.")
-    info.update(managed_ref="artifact:" + aid, size_bytes=len(content))
+    info.update(created_at=datetime.now(timezone.utc).isoformat(), managed_ref="artifact:" + aid, size_bytes=len(content))
     db.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,?)",
                (aid, tid, call_id, json.dumps(info), digest, content))
     return {"artifact_id": aid}

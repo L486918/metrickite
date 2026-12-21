@@ -61,8 +61,16 @@ def coverage(db, policy, result, records, sessions=None, *, check_files=False):
             "calculation_replayable": replay, "database_reproducible": False,
             "database_reason": "snapshot_unavailable",
         })
+    from metrickite.tracing.retention import expired
     for key in gaps:
         status[key] = "missing"
+    if expired(db, "conversation", tid):
+        for category in ("user_question", "clarifications", "business_decisions", "final_answer", "answer_bindings"):
+            if status[category] != na:
+                status[category] = "expired"
+                gaps.add(category)
+    if any(w["code"] == "FRAME_EXPIRED" for w in result.get("warnings", [])):
+        status["result_frames"] = "expired"
     result.update(coverage=status, missing_items=sorted(gaps), verification_statuses=sorted({
         c["verification_status"] for c in records["claims"]}),
         capture_completeness="partial" if gaps else ("unknown" if "unknown" in status.values() else "complete"))
@@ -82,7 +90,7 @@ def search(db, policy, summary, page_size, cursor, **filters):
     start, end = [events.utc(filters[k]) if filters.get(k) else None for k in ("start_time", "end_time")]
     results = []
     last = None
-    for row in db.execute("SELECT rowid,trace_id FROM traces WHERE rowid<? ORDER BY rowid DESC", (before,)):
+    for row in db.execute("SELECT rowid,trace_id FROM traces WHERE rowid<? AND status!='expired' ORDER BY rowid DESC", (before,)):
         tid = row["trace_id"]
         trace = summary(tid)
         if any(filters.get(k) and filters[k] != trace.get(k)
