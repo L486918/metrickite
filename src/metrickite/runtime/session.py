@@ -243,6 +243,34 @@ class SessionStore:
             self.frames.observe("read", self.store_id, self.base_dir, meta)
         return df, meta
 
+    def expire_frame(self, origin) -> None:
+        """Match a managed generation without decoding or returning protected rows."""
+        if origin["store_id"] != self.store_id:
+            raise ExecutionError("FRAME_STORE_MISMATCH", "Session store mismatch.")
+        folder = self._session_dir(origin["session_id"])
+        name = self._validate_id(origin["frame_id"], "frame")
+        path = folder / (name + ".meta.json")
+        parquet = folder / (name + ".parquet")
+        if path.is_symlink() or parquet.is_symlink():
+            raise ExecutionError("FRAME_NOT_FOUND", "Frame unavailable.")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("expired") and data.get("frame_ref_id") == origin["frame_ref_id"] and not parquet.exists():
+            return
+        with parquet.open("rb") as stream:
+            data["content_hash"] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+        FrameLog(expected_ref=origin["frame_ref_id"]).validate_reference(self.store_id, data)
+        # Keep an ID reservation and an explicit unavailable item in inspect_session.
+        marker = {k: origin[k] for k in ("session_id", "frame_id", "frame_ref_id")}
+        marker.update(expired=True, operation="expired", catalog_version=None, row_count=None, executed_at=None)
+        temporary = folder / (name + "." + uuid.uuid4().hex + ".pending")
+        with temporary.open("x", encoding="utf-8") as target:
+            json.dump(marker, target)
+        try:
+            parquet.unlink()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def list_frames(self, session_id: str) -> list[dict[str, Any]]:
         s_dir = self._session_dir(session_id)
         if not s_dir.is_dir():

@@ -96,3 +96,21 @@ def expand(db, policy, tid, roots=None):
     except CycleError as exc:
         raise StructuredQueryError("TRANSFORM_CYCLE", "Transformation references must be acyclic.") from exc
     return {"transformations": steps, "batches": list(batches.values()), "gaps": gaps}
+
+
+def frame_inputs(graph):
+    refs = {part["frame_ref_id"] for step in graph["transformations"]
+            for part in step["inputs"] if "frame_ref_id" in part}
+    return refs | {batch["frame_ref_id"] for batch in graph["batches"]}
+
+
+def availability(db, policy, sessions, refs):
+    from metrickite.errors import SemanticEngineError
+    from metrickite.tracing import claims, frames
+    warnings = []
+    for ref in sorted(refs):
+        try:
+            claims.load(frames.resolve(db, ref), policy, sessions)
+        except (SemanticEngineError, ValueError, TypeError, OSError) as exc:
+            warnings.append({"frame_ref_id": ref, "code": getattr(exc, "code", "FRAME_UNAVAILABLE")})
+    return warnings

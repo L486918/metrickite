@@ -161,7 +161,11 @@ class TraceStore:
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
                     from metrickite.tracing.hooks import SCHEMA as HOST_SCHEMA
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA + verification.SCHEMA + HOST_SCHEMA)
+                    db.executescript(
+                        _SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA
+                        + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA + retention.SCHEMA
+                        + verification.SCHEMA + HOST_SCHEMA
+                    )
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -438,7 +442,10 @@ class TraceStore:
             elif view == "claims":
                 result.update(conclusions.items(db, self.policy, trace_id))
             elif view == "lineage":
-                result.update(transforms.expand(db, self.policy, trace_id))
+                graph = transforms.expand(db, self.policy, trace_id)
+                issues = transforms.availability(db, self.policy, self.sessions, transforms.frame_inputs(graph))
+                graph["gaps"].extend(item["code"] for item in issues)
+                result.update(graph)
                 result.update(frames.inspect(db, self.policy, trace_id, **filters))
             elif view == "queries":
                 result.update(queries.inspect(db, self.policy, trace_id, **filters))

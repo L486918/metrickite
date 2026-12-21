@@ -16,7 +16,7 @@ def test_decimal_checks_audit_and_evidence_loss(tmp_path, monkeypatch):
                 if key == "c":
                     data["bindings"][0]["display_value"] = "12,345.66"
                 assert (await call(c, "finish_trace", trace_id=tid, status="completed",
-                                   answer="金额", **data))["ok"]
+                                   answer=data["bindings"][0]["display_value"], **data))["ok"]
             verified = await call(c, "verify_claim", trace_id=tid, claim_id="a")
             assert verified["status"] == "verified" and verified["computed_value"] == "12345.67"
             assert verified["checks"][-1]["expected"] == "12,345.67"

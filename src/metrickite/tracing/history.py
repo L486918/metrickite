@@ -2,8 +2,8 @@
 
 import json
 
-from metrickite.errors import SemanticEngineError, StructuredQueryError
-from metrickite.tracing import claims, events, frames, transforms
+from metrickite.errors import StructuredQueryError
+from metrickite.tracing import events, transforms
 from metrickite.tracing.policy import fingerprint
 
 
@@ -47,13 +47,9 @@ def coverage(db, policy, result, records, sessions=None, *, check_files=False):
         refs = {json.loads(r[0])["frame_ref_id"] for r in db.execute(
             "SELECT payload FROM events WHERE trace_id=? AND event_type IN ('frame.created','frame.read')", (tid,))}
         refs.update(e["frame_ref_id"] for e in records["evidence"] if e.get("frame_ref_id"))
-        warnings = []
-        for ref in sorted(refs):
-            try:
-                claims.load(frames.resolve(db, ref), policy, sessions)
-            except (SemanticEngineError, ValueError, TypeError, OSError) as exc:
-                warnings.append({"frame_ref_id": ref, "code": getattr(exc, "code", "FRAME_UNAVAILABLE")})
         graph = transforms.expand(db, policy, tid)
+        refs.update(transforms.frame_inputs(graph))
+        warnings = transforms.availability(db, policy, sessions, refs)
         if graph["gaps"]:
             gaps.add("agent_transformations")
         if warnings:

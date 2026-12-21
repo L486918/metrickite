@@ -137,7 +137,8 @@ def read_frame(
     if format == "display" and amount_columns is None:
         for field in fields:
             values = saved[field].dropna()
-            if not values.empty and isinstance(values.iloc[0], (Decimal, float)):
+            if not values.empty and (pd.api.types.is_float_dtype(values.dtype)
+                                     or isinstance(values.iloc[0], (Decimal, float))):
                 amounts.add(field)
 
     order = parse_order_by(order_by)
@@ -164,20 +165,26 @@ def read_frame(
         **selection,
     }
 
+    def completeness(count):
+        if count != len(saved) or len(fields) != len(saved.columns):
+            return False
+        return meta.get("frame_complete")
+
     if delivery_mode == "export":
         from metrickite.tracing.artifacts import check
         check(store.policy)
         if cursor or page_size is not None:
             raise StructuredQueryError("INVALID_EXPORT", "Export applies to the entire selection.")
+        result.update(returned_row_count=len(selected), preview_limit=None, selection_complete=True,
+                      preview_truncated=False, result_complete=completeness(len(selected)), next_cursor=None)
+        if len(_encode({**result, **(response_fields or {}), "artifact_id": "f" * 32})) > MAX_RESPONSE_BYTES:
+            raise StructuredQueryError("FRAME_RESPONSE_TOO_LARGE", "Export metadata exceeds the response budget.")
         output = io.StringIO(newline="")
         writer = csv.writer(output)
         writer.writerow(fields)
         for values in selected[fields].itertuples(index=False, name=None):
             writer.writerow([_cell(v, f, amounts) for f, v in zip(fields, values)])
-        return {**result, "_csv": output.getvalue().encode(), "returned_row_count": len(selected),
-                "preview_limit": None, "selection_complete": True, "preview_truncated": False,
-                "result_complete": bool(meta.get("frame_complete") and len(selected) == len(saved)
-                                        and len(fields) == len(saved.columns)), "next_cursor": None}
+        return {**result, "_csv": output.getvalue().encode()}
 
     # Reserve the largest possible footer so a full page, including the
     # continuation cursor, fits the response budget even with multibyte text.
@@ -202,11 +209,10 @@ def read_frame(
 
     end = offset + len(rows)
     truncated = len(rows) < len(selected)
-    all_saved = len(rows) == len(saved) and len(fields) == len(saved.columns)
     return {
         **result, "rows": rows, "returned_row_count": len(rows),
         "truncated": truncated, "preview_truncated": truncated,
-        "result_complete": meta.get("frame_complete") if all_saved else False,
+        "result_complete": completeness(len(rows)),
         "selection_complete": not truncated,
         "next_cursor": _cursor(scope, end) if end < len(selected) else None,
     }

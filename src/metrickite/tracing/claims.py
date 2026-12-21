@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS claim_items (
 );
 CREATE INDEX IF NOT EXISTS claim_trace ON claim_items(trace_id,claim_id,kind);
 """
+RESOLVED = {"cells", "matched_rows", "candidate_count", "queries", "frame", "verified",
+            "verification_status", "verification_runs", "source"}
 KEYS = {"claims": "claim_id", "evidence": "evidence_id", "bindings": "binding_id"}
 
 
@@ -51,7 +53,7 @@ def register(db, policy, tid, payload):
         for raw in rows:
             require(isinstance(raw, dict), "Expected a structured item.")
             row = dict(raw)
-            require(not set(row).intersection({"source", "verification_status", "verified", "verification_runs"}),
+            require(not RESOLVED.intersection(row),
                     "Verification and source are assigned by the server.")
             for field in ("claim_id", key):
                 require(isinstance(row.get(field), str) and row[field].strip(), "A stable ID is required.")
@@ -128,7 +130,7 @@ def load(origin, policy, sessions):
 def source(db, policy, sessions, ev, gaps):
     from metrickite.runtime.frame_reader import _cell
 
-    result = dict(ev)
+    result = {k: v for k, v in ev.items() if k not in RESOLVED}
     try:
         origin = frames.resolve(db, ev["frame_ref_id"])
         result["frame"] = {k: origin[k] for k in origin.keys() if k not in ("directory", "metadata")}
@@ -204,7 +206,7 @@ def lookup(db, policy, sessions, summary, *, binding_id=None, claim_id=None, loc
         if aid and aid not in attached:
             attached[aid] = artifacts.inspect(db, policy, tid, aid)["artifacts"][0]
     invalid = [a for a in attached.values() if a["status"] != "available"]
-    if invalid:
+    if invalid and (binding_id or artifact_id):
         return {"ok": True, "trace_id": tid, "artifacts": invalid,
                 "gaps": ["artifact_" + a["status"] for a in invalid]}
     if binding_id or location is not None or value is not None or not claim_id:
@@ -216,6 +218,7 @@ def lookup(db, policy, sessions, summary, *, binding_id=None, claim_id=None, loc
     require(claim, "Claim unavailable.")
     evidence = [e for e in records["evidence"] if e["claim_id"] == claim_id]
     gaps = [] if evidence else ["claim_evidence"]
+    gaps.extend("artifact_" + a["status"] for a in invalid)
     sources = []
     for ev in evidence:
         if ev.get("frame_ref_id"):
@@ -226,6 +229,11 @@ def lookup(db, policy, sessions, summary, *, binding_id=None, claim_id=None, loc
                 gaps.append("missing_frame_ref")
     graph = transforms.expand(db, policy, tid, [e["transform_id"] for e in evidence if e.get("transform_id")])
     gaps.extend(graph.pop("gaps"))
+    extra_refs = transforms.frame_inputs(graph) - {e.get("frame_ref_id") for e in evidence}
+    graph["input_warnings"] = transforms.availability(db, policy, sessions, extra_refs)
+    gaps.extend(w["code"] for w in graph["input_warnings"])
+    if gaps and claim["verification_status"] == "verified":
+        claim["verification_status"] = "insufficient_evidence"
     context = []
     for row in db.execute("""SELECT event_id,event_type,payload,source FROM events WHERE trace_id=?
                              AND event_type IN ('agent.decision','agent.assumption','user.clarification',

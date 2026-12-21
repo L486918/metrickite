@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 
 from metrickite.errors import SemanticEngineError, StructuredQueryError
-from metrickite.tracing import claims, frames
+from metrickite.tracing import frames
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS expirations (
@@ -59,17 +59,10 @@ def purge(store, rules, *, now=None):
                     continue
                 origin = frames.resolve(db, ref)
                 try:
-                    claims.load(origin, store.policy, store.sessions)
-                    directory = store.sessions if store.policy.restricted else origin["directory"] or store.sessions
-                    sessions = SessionStore(directory, create=False, policy=store.policy)
-                    folder = sessions._session_dir(origin["session_id"])
-                    name = sessions._validate_id(origin["frame_id"], "frame")
-                    # Leave the generation marker to prevent another frame reusing the same ID.
-                    path = folder / (name + ".meta.json")
-                    marker = {k: origin[k] for k in ("session_id", "frame_id", "frame_ref_id")}
-                    marker["expired"] = True
-                    path.write_text(json.dumps(marker), encoding="utf-8")
-                    (folder / (name + ".parquet")).unlink()
+                    directory = store.sessions if store.policy.owner else origin["directory"] or store.sessions
+                    if not directory:
+                        raise StructuredQueryError("FRAME_STORE_MISMATCH", "Configure the session directory.")
+                    SessionStore(directory, create=False, policy=store.policy).expire_frame(origin)
                     db.execute("UPDATE frame_refs SET metadata=?,content_hash=NULL WHERE frame_ref_id=?",
                                (json.dumps({"expired": True}), ref))
                     mark("frame", ref)

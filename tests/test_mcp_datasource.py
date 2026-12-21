@@ -100,7 +100,12 @@ def test_standby_tools_and_single_table_evidence(standby: Client, tmp_path: Path
                 assert hidden not in wire
             again = (await client.call_tool("describe_table", {**args, "table": "main.events"})).data
             assert again["call_id"] != detail["call_id"] and again["span_id"] != detail["span_id"]
-            assert again == {**detail, "call_id": again["call_id"], "span_id": again["span_id"]}
+            for result_data in (detail, again):
+                assert result_data["traceparent"] == f"00-{result_data['call_id']}-{result_data['span_id']}-01"
+            dynamic = {"call_id", "span_id", "traceparent"}
+            assert {k: v for k, v in again.items() if k not in dynamic} == {
+                k: v for k, v in detail.items() if k not in dynamic
+            }
             error = (await client.call_tool("describe_table", {**args, "table": "broken"})).data
             assert not error["ok"] and error["code"] == "DATASOURCE_READ_FAILED"
             assert "obsolete" not in json.dumps(error)

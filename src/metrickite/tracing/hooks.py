@@ -14,6 +14,12 @@ from metrickite.tracing.policy import TracePolicy, fingerprint
 from metrickite.tracing.store import TraceStore
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS host_tools (
+    session_key TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    route TEXT NOT NULL REFERENCES host_turns(route) ON DELETE CASCADE,
+    PRIMARY KEY(session_key,host_id)
+);
 CREATE TABLE IF NOT EXISTS host_turns (
     route TEXT PRIMARY KEY,
     session_key TEXT NOT NULL,
@@ -23,7 +29,7 @@ CREATE TABLE IF NOT EXISTS host_turns (
 );
 """
 HOSTS = {"codex": ("UserPromptSubmit", "PostToolUse", "Interrupt", "Stop", "SessionEnd")}
-HOSTS["claude"] = HOSTS["codex"] + ("PostToolUseFailure", "StopFailure")
+HOSTS["claude"] = HOSTS["codex"] + ("PreToolUse", "PostToolUseFailure", "StopFailure")
 FIELDS = {"question", "clarifications", "calls", "answer"}
 PREFIX = re.compile(r"^\[mk:([A-Za-z0-9_-]{1,64})\]\s+(.+)$", re.S)
 MANAGEMENT = {"start_trace", "finish_trace", "inspect_trace", "list_traces", "record_trace_events",
@@ -68,6 +74,14 @@ def capture(store, host, packet, grants):
             capture(store, host, {**packet, "turn_id": active[0]}, grants)
         return {}
     if host == "claude":
+        mapping = packet.get("tool_use_id")
+        if event in ("PostToolUse", "PostToolUseFailure") and mapping and not turn and store.path.exists():
+            with store._transaction(write=True) as db:
+                bound = db.execute("""SELECT turn_id FROM host_turns JOIN host_tools USING(route)
+                                     WHERE host_tools.session_key=? AND host_id=?""",
+                                   (session_key, mapping)).fetchone()
+            if bound:
+                turn = bound[0]
         # Some versions omit the turn on Stop and PostToolUse. A session alone is
         # insufficient if two tagged turns are open. Nested tools need explicit scope.
         if event == "UserPromptSubmit":
@@ -80,15 +94,23 @@ def capture(store, host, packet, grants):
             if not store.path.exists():
                 return {}
             explicit = ((packet.get("tool_input") or {}).get("trace_context") or {}).get("trace_id")
+            if not explicit:
+                explicit = tool_result(packet.get("tool_response")).get("trace_id")
             if nested and not explicit:
                 return {}
             with store._transaction(write=True) as db:
-                candidates = list(db.execute("""SELECT turn_id FROM host_turns WHERE session_key=?
+                candidates = list(db.execute("""SELECT turn_id,trace_id FROM host_turns WHERE session_key=?
                     AND (closed=0 OR ? IS NOT NULL) AND (? IS NULL OR trace_id=?) AND (? IS NULL OR turn_id=?)""",
                     (session_key, explicit, explicit, explicit, turn, turn)))
-            if len(candidates) != 1:
+            if event == "PostToolUse" and not explicit and not turn:
+                if len(candidates) == 1 and "calls" in grants and packet.get("tool_name", "").startswith("mcp__metrickite__"):
+                    # A delayed receipt may belong to another turn in the same session.
+                    report(store, candidates[0]["trace_id"], candidates[0]["turn_id"], "host.gap",
+                           {"reason": "missing_call_context"}, packet.get("tool_use_id"))
                 return {}
-            turn = candidates[0][0]
+            if not candidates or (len(candidates) != 1 and not explicit):
+                return {}
+            turn = candidates[-1][0]
     if not isinstance(turn, str) or not turn:
         return {}
     route = fingerprint([host, sid, turn])
@@ -123,9 +145,15 @@ def capture(store, host, packet, grants):
     if not row:
         return {}
     tid = row["trace_id"]
-    if event in ("PostToolUse", "PostToolUseFailure"):
+    if event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
         tool = packet.get("tool_name", "")
         if "calls" not in grants or not tool.startswith("mcp__metrickite__") or tool.split("__")[-1] in MANAGEMENT:
+            return {}
+        if event == "PreToolUse":
+            if packet.get("tool_use_id"):
+                with store._transaction(write=True) as db:
+                    db.execute("INSERT OR IGNORE INTO host_tools VALUES (?,?,?)",
+                               (session_key, packet["tool_use_id"], route))
             return {}
         result = tool_result(packet.get("tool_response"))
         cid = result.get("call_id")

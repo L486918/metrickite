@@ -6,6 +6,7 @@ import json
 from uuid import uuid4
 
 from metrickite.errors import StructuredQueryError
+from metrickite.tracing.policy import fingerprint
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS verification_runs (
@@ -48,8 +49,13 @@ def display(value, spec):
         raise Unsupported("display_rule")
     places = spec.get("decimals", 2)
     percent = spec.get("percent", False)
-    result = rounded(value * (100 if percent else 1), places, spec.get("rounding", "half_up"))
+    result = rounded(value * (100 if percent else 1), places, spec.get("rounding", "half_even"))
     return format(result, ("," if spec.get("grouping") else "") + f".{places}f") + ("%" if percent else "")
+
+
+def revision(db, tid, cid):
+    return fingerprint([tuple(row) for row in db.execute(
+        "SELECT kind,id,details FROM claim_items WHERE trace_id=? AND claim_id=? ORDER BY kind,id", (tid, cid))])
 
 
 def current(db, policy, tid, claim):
@@ -62,6 +68,8 @@ def current(db, policy, tid, claim):
     claim["verification_runs"] = runs
     if runs:
         latest = runs[-1]
+        if latest.get("revision") != revision(db, tid, claim["claim_id"]):
+            return
         if latest["verification_scope"] == "full" or latest["status"] != "verified":
             claim["verification_status"] = latest["status"]
 
@@ -75,17 +83,80 @@ def calculate(trace, checks, read):
     if len(trace["evidence"]) != 1:
         raise Incomplete("expected_one_source")
     cells = trace["evidence"][0].get("cells", {})
-    if len(cells) != 1:
+    if trace["evidence"][0].get("matched_rows") != 1 or len(cells) != 1:
         raise Incomplete("expected_one_cell")
     return number(next(iter(cells.values())))
 
 
+def bound_text(trace, binding):
+    """Resolve Unicode offsets or a 1-based data cell in a Markdown pipe table."""
+    if binding.get("artifact_id"):
+        # File coordinates are reported by the producer. Never parse or execute external content.
+        return None
+    answer = next((a.get("answer") for a in trace["answers"]
+                   if a["event_id"] == binding.get("answer_event_id")), None)
+    if not isinstance(answer, str):
+        raise Incomplete("answer_unavailable")
+    loc = binding.get("location", {})
+    if "start" in loc or "end" in loc:
+        start, end = loc.get("start"), loc.get("end")
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(answer):
+            raise Incomplete("invalid_text_range")
+        return answer[start:end]
+    if answer.strip() == str(binding["display_value"]):
+        return answer.strip()
+    if binding.get("location_type") == "markdown":
+        tables = []
+        rows = []
+        for line in answer.splitlines() + [""]:
+            if "|" in line:
+                rows.append([cell.strip() for cell in line.strip().strip("|").split("|")])
+            elif rows:
+                if len(rows) >= 2 and all(cell.strip(":- ") == "" for cell in rows[1]):
+                    tables.append(rows[2:])
+                rows = []
+        index = loc.get("table_index", 0 if len(tables) == 1 else None)
+        row, col = loc.get("row"), loc.get("column")
+        if all(type(k) is int for k in (index, row, col)) and index >= 0 and row > 0 and col > 0:
+            try:
+                return tables[index][row-1][col-1]
+            except IndexError:
+                pass
+    raise Incomplete("unresolved_answer_location")
+
+
+def check_display(trace, result, actual, *, rank=False):
+    if not trace["bindings"] and result["verification_scope"] == "display":
+        raise Incomplete("no_display_binding")
+    for binding in trace["bindings"]:
+        if "display_value" not in binding:
+            raise Incomplete("missing_display")
+        bid = binding["binding_id"]
+        if binding.get("raw_value") is not None and not isinstance(actual, list):
+            result["checks"].append({"check": "raw_value", "binding_id": bid,
+                                     "passed": number(binding["raw_value"]) == actual})
+        rendered = bound_text(trace, binding)
+        if rendered is not None:
+            result["checks"].append({"check": "answer_text", "binding_id": bid,
+                                     "observed": rendered, "passed": rendered == str(binding["display_value"])})
+        expected = str(actual) if rank else display(actual, binding.get("format_spec", {}))
+        result["checks"].append({"check": "display", "binding_id": bid, "expected": expected,
+                                 "observed": binding["display_value"],
+                                 "passed": expected == str(binding["display_value"])})
+
+
 def evaluate(trace, result, read):
-    if trace["gaps"]:
-        raise Incomplete(", ".join(trace["gaps"]))
+    blocking = [gap for gap in trace["gaps"] if not (
+        result["verification_scope"] in {"raw_value", "calculation"} and gap.startswith("artifact_"))]
+    if blocking:
+        raise Incomplete(", ".join(blocking))
     scope, checks = result["verification_scope"], result["checks"]
     if trace["claim"].get("claim_type") in ("rank", "top_n"):
         ranking(trace, result, read)
+        if scope in {"display", "full"}:
+            check_display(trace, result, result["computed_value"], rank=True)
+            if not all(check["passed"] for check in checks):
+                result.update(status="mismatch", reason="ranking_or_display_differs")
         return
     actual = calculate(trace, checks, read)
     declared = number(result["declared_value"])
@@ -93,17 +164,7 @@ def evaluate(trace, result, read):
     if scope != "display":
         checks.append({"check": "declared_value", "passed": declared == actual})
     if scope in {"display", "full"}:
-        if not trace["bindings"] and scope == "display":
-            raise Incomplete("no_display_binding")
-        for binding in trace["bindings"]:
-            if "display_value" not in binding:
-                raise Incomplete("missing_display")
-            if binding.get("raw_value") is not None:
-                checks.append({"check": "raw_value", "binding_id": binding["binding_id"],
-                               "passed": number(binding["raw_value"]) == actual})
-            expected = display(actual, binding.get("format_spec", {}))
-            checks.append({"check": "display", "binding_id": binding["binding_id"], "expected": expected,
-                           "observed": binding["display_value"], "passed": expected == binding["display_value"]})
+        check_display(trace, result, actual)
     passed = all(item["passed"] for item in checks)
     result.update(status="verified" if passed else "mismatch", reason="matched" if passed else "value_differs")
 
@@ -113,7 +174,8 @@ def verify(db, trace, scope, read):
         raise StructuredQueryError("INVALID_VERIFICATION_SCOPE", "Use full, raw_value, calculation or display.")
     claim = trace["claim"]
     result = {"run_id": uuid4().hex, "trace_id": trace["trace_id"], "claim_id": claim["claim_id"],
-              "verified_at": datetime.now(timezone.utc).isoformat(), "rule_version": "1.0",
+              "verified_at": datetime.now(timezone.utc).isoformat(), "rule_version": "1.1",
+              "revision": revision(db, trace["trace_id"], claim["claim_id"]),
               "verification_scope": scope, "declared_value": claim.get("value"), "computed_value": None,
               "difference": None, "checks": [], "evidence": [e["evidence_id"] for e in trace["evidence"]]}
     try:
@@ -141,6 +203,15 @@ def derived(trace, checks):
     graph = trace["transformations"]
     if not graph:
         raise Incomplete("transformation_required")
+    kind = trace["claim"]["claim_type"]
+    operations = [step for step in graph if step["operation"] not in {"round", "format"}]
+    final = (operations or graph)[-1]
+    required = {"sum": "aggregate", "aggregate": "aggregate", "arithmetic": "arithmetic",
+                "ratio": "ratio", "yoy": "compare", "growth": "compare", "unit_convert": "unit_convert"}
+    if kind in required and final["operation"] != required[kind]:
+        raise Incomplete("claim_operation_mismatch")
+    if kind in {"yoy", "growth"} and final.get("parameters", {}).get("formula") != kind:
+        raise Incomplete("period_formula_mismatch")
     values = {}
     evidence = trace["evidence"]
     used = set()
@@ -166,6 +237,12 @@ def derived(trace, checks):
             if len(sources) != 1 or len(sources[0].get("cells", {})) != 1:
                 raise Incomplete("ambiguous_input")
             e = sources[0]
+            if op == "compare":
+                period = params.get("current_period" if index == 0 else "baseline_period")
+                starts = [(q.get("query") or {}).get("start_date") for q in e.get("queries", [])
+                          if isinstance(q.get("query"), dict)]
+                if any(stamp and stamp != period for stamp in [e.get("period"), *starts]):
+                    raise Incomplete("input_period_mismatch")
             unit = e.get("unit")
             if not unit:
                 raise Incomplete("input_unit")

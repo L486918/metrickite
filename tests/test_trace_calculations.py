@@ -23,11 +23,11 @@ def test_multi_input_calculation_and_rule_boundaries(tmp_path):
             refs = [await saved(c, tmp_path, tid, "source"+str(i), {"id": [1], "v": [v]})
                     for i, v in enumerate([Decimal("120.55"), Decimal("100.00"), Decimal("0"), None])]
 
-            async def check(key, op, params, value, unit="CNY", inputs=(0, 1), expected="verified", **fields):
+            async def check(key, op, params, value, unit="CNY", inputs=(0, 1), expected="verified", claim_type="derived", **fields):
                 step = event(key, "agent.transform", transform_id=key, operation=op, parameters=params,
                              inputs=[{"frame_ref_id": refs[i]} for i in inputs], **fields)
                 claim = event("claim"+key, "agent.claim", claims=[
-                    {"claim_id": key, "claim_type": "derived", "value": value, "unit": unit}],
+                    {"claim_id": key, "claim_type": claim_type, "value": value, "unit": unit}],
                     evidence=[dict(claim_id=key, evidence_id=key+str(i), columns=["v"], row_selector={"id": 1},
                                    unit="CNY", transform_id=key, frame_ref_id=refs[i]) for i in inputs])
                 assert (await call(c, "record_trace_events", trace_id=tid, events=[step, claim]))["ok"]
@@ -38,6 +38,8 @@ def test_multi_input_calculation_and_rule_boundaries(tmp_path):
             wrong = await check("subtract", "arithmetic", {"formula": "-"}, "20.56", expected="mismatch")
             assert wrong["difference"] == "0.01"
             await check("share", "ratio", {"formula": "numerator/denominator"}, "1.2055", "ratio")
+            await check("wrong_formula", "ratio", {"formula": "numerator/denominator"}, "1.2055", "ratio",
+                        claim_type="yoy", expected="insufficient_evidence")
             dates = dict(current_period="2026-01-01", baseline_period="2025-01-01", grain="month")
             for rule in ("yoy", "growth"):
                 await check(rule, "compare", dict(formula=rule, **dates), "0.2055", "ratio")
