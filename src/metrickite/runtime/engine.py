@@ -33,6 +33,7 @@ from metrickite.semantic.ossie_validator import (
     SUPPORTED_EXTENSION_KEYS,
 )
 from metrickite.semantic.schema import AiContextInfo
+from metrickite.tracing.queries import QueryLog, submit
 
 
 METRICKITE_VERSION = "0.3.0"
@@ -132,12 +133,14 @@ class AnalysisEngine:
         catalog: CompiledSemanticCatalog,
         executor: QueryExecutor,
         session_store: SessionStore,
+        queries: QueryLog | None = None,
     ) -> None:
         self.catalog = catalog
         self.planner = QueryPlanner(catalog)
         self.sql_builder = SqlBuilder(catalog)
         self.executor = executor
         self.session_store = session_store
+        self.queries = queries
 
     def get_capabilities(self) -> dict[str, Any]:
         """Return MetricKite engine metadata, Apache Ossie spec version, and supported extension keys."""
@@ -307,6 +310,11 @@ class AnalysisEngine:
             )
             plan = self.planner.plan(mq)
             sql = self.sql_builder.build(plan)
+            if self.queries:
+                self.queries.compiled(
+                    sql, "audit_plan" if self.queries.auditing else "explain", self.catalog.dialect,
+                    query=plan.query.model_dump(mode="json"), scope=self._business_scope(plan),
+                )
             return {
                 "ok": True,
                 "catalog_version": self.catalog.version_hash,
@@ -352,6 +360,7 @@ class AnalysisEngine:
             definitions[name] = {
                 "description": metric.description,
                 "expression": metric.expression_raw,
+                "dependencies": list(metric.direct_dependencies),
                 "unit": metric.unit,
                 "additivity": metric.additivity,
                 "root_datasets": list(self.catalog.metric_root_datasets[name]),
@@ -377,6 +386,13 @@ class AnalysisEngine:
         """Execute the exact explain SQL. Only a full page of groups needs a probe."""
         ast = self.sql_builder.build_ast(plan)
         sql = ast.sql(dialect=self.catalog.dialect, pretty=True)
+        scope = self._business_scope(plan)
+        query = plan.query.model_dump(mode="json")
+        statement = None
+        if self.queries:
+            statement = self.queries.compiled(
+                sql, "audit_query" if self.queries.auditing else "main", self.catalog.dialect, query=query, scope=scope,
+            )
         probe_sql = None
         limited = False
         grouped = bool(plan.dimensions) or plan.parsed_time_grain.kind != "total"
@@ -386,7 +402,7 @@ class AnalysisEngine:
             else nullcontext(self.executor)
         )
         with snapshot as executor:
-            df = executor.execute(sql, expected_columns=plan.expected_columns)
+            df = submit(statement, executor.execute, sql, expected_columns=plan.expected_columns)
             if len(df) > plan.limit:
                 raise ExecutionError(
                     code="OUTPUT_ROW_LIMIT_EXCEEDED",
@@ -402,8 +418,14 @@ class AnalysisEngine:
                 ast.set("expressions", [exp.Literal.number(1)])
                 probe = ast.limit(1).offset(plan.limit)
                 probe_sql = probe.sql(dialect=self.catalog.dialect, pretty=True)
+                probe_statement = None
+                if self.queries and statement:
+                    probe_statement = self.queries.compiled(
+                        probe_sql, "limit_probe", self.catalog.dialect, query=query, scope=scope,
+                        query_ref=statement["query_ref"],
+                    )
                 try:
-                    limited = not executor.execute(probe_sql).empty
+                    limited = not submit(probe_statement, executor.execute, probe_sql).empty
                 except SemanticEngineError as exc:
                     raise ExecutionError(
                         code="LIMIT_PROBE_FAILED",
@@ -416,9 +438,9 @@ class AnalysisEngine:
 
         return df, {
             "execution_source": "semantic",
-            "query": plan.query.model_dump(mode="json"),
+            "query": query,
             "compiled_sql": sql,
-            "business_scope": self._business_scope(plan),
+            "business_scope": scope,
             "limit_truncated": limited,
             "limit_probe_sql": probe_sql,
         }

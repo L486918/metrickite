@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from inspect import Parameter, signature
 from typing import Any, Callable
 
@@ -91,7 +92,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         call_id: str | None = None, span_id: str | None = None,
         page_size: int = 100, cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Read summary, timeline, decisions, calls or errors. Filter by [start_time, end_time),
+        """Read summary, timeline, decisions, calls, errors or queries. Filter by [start_time, end_time),
         type, call or span. Calls default to tool.started, errors to tool.failed.
         Repeat filters with next_cursor. Order follows ingestion sequence.
         """
@@ -130,6 +131,12 @@ def business_tools(mcp: FastMCP, store: TraceStore, current: Callable[[], dict[s
                 def invoke() -> dict[str, Any]:
                     if "workspace" not in original.parameters:
                         return fn(**args)
+                    if workspace["engine"] is not None:
+                        # The active engine is shared. Attach the observer only to this invocation.
+                        engine = copy(workspace["engine"])
+                        call.queries.catalog_version = engine.catalog.version_hash
+                        engine.queries = call.queries
+                        workspace["engine"] = engine
                     result = fn(workspace, **args)
                     if call.tool_name == "load_workspace" and result["ok"]:
                         call.workspace_id = workspace_id(workspace)

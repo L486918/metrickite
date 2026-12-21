@@ -63,7 +63,7 @@ def test_retry_history_and_workspace_snapshot(tmp_path, model_yaml_path, warehou
                 assert err["error"]["code"] == reply["code"] and err["failure_stage"] == reply["failure_stage"]
             for item in attempts:
                 history = await call(client, "inspect_trace", trace_id=tid, view="timeline", call_id=item["call_id"])
-                assert [e["event_type"] for e in history["events"]] == [
+                assert [e["event_type"] for e in history["events"] if e["event_type"].startswith("tool.")] == [
                     "tool.started", "tool.completed" if item["ok"] else "tool.failed",
                 ]
                 assert all(e["span_id"] == item["span_id"] and e["source"] == "metrickite" for e in history["events"])

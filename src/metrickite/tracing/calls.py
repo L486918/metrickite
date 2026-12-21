@@ -14,6 +14,7 @@ from metrickite.errors import StructuredQueryError
 from metrickite.tracing.context import TraceContext
 from metrickite.tracing.events import timeline
 from metrickite.tracing.policy import TracePolicy
+from metrickite.tracing.queries import QueryLog
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -70,12 +71,13 @@ class Call:
     started_at: str = field(default_factory=_now)
     start_clock: float = field(default_factory=monotonic)
     context: TraceContext | None = None
+    queries: QueryLog = field(default_factory=QueryLog)
 
     @property
     def trace_id(self) -> str | None:
         return self.context.trace_id if self.context else None
 
-    def _event(self, db: sqlite3.Connection, kind: str, at: str, **payload: Any) -> None:
+    def event(self, db: sqlite3.Connection, kind: str, at: str, **payload: Any) -> None:
         db.execute(
             """INSERT INTO events (schema_version,event_id,trace_id,span_id,call_id,event_type,
                source,payload,occurred_at,recorded_at) VALUES ('1.0',?,?,?,?,?,'metrickite',?,?,?)""",
@@ -96,15 +98,16 @@ class Call:
             (self.call_id, self.trace_id, self.span_id, ctx and ctx.host_tool_call_id, ctx and ctx.turn_id,
              ctx and ctx.correlation_id, self.workspace_id, self.tool_name, json.dumps(arguments), self.started_at),
         )
-        self._event(db, "tool.started", self.started_at, arguments=arguments)
+        self.event(db, "tool.started", self.started_at, arguments=arguments)
 
     def finish(self, db: sqlite3.Connection, result: dict[str, Any], policy: TracePolicy) -> None:
         ended_at = _now()
         duration = round((monotonic() - self.start_clock) * 1000, 3)
         status = "completed" if result["ok"] else "failed"
+        self.queries.save(db, self, policy, result)
         summary = {k: result[k] for k in _SUMMARY_FIELDS if k in result}
         if result["ok"] and self.tool_name == "load_workspace":
-            self._event(db, "workspace.loaded", ended_at, workspace_id=self.workspace_id, **summary)
+            self.event(db, "workspace.loaded", ended_at, workspace_id=self.workspace_id, **summary)
         elif result["ok"] and self.tool_name == "search_metrics":
             summary["candidates"] = [{k: m[k] for k in ("name", "description", "metric_type")}
                                      for m in result["metrics"]]
@@ -113,7 +116,7 @@ class Call:
         summary = policy.call_summary(summary)
         if result["ok"] and self.tool_name in {"search_metrics", "describe_metric"}:
             kind = "metric.searched" if self.tool_name == "search_metrics" else "metric.described"
-            self._event(db, kind, ended_at, response_summary=summary)
+            self.event(db, kind, ended_at, response_summary=summary)
         stage = result.get("failure_stage")
         error = None if result["ok"] else {
             "code": result["code"], "stage": stage, "error_type": result.get("error_type"),
@@ -125,7 +128,7 @@ class Call:
              json.dumps(error) if error else None, self.call_id),
         )
         db.execute("UPDATE spans SET status=?, ended_at=? WHERE span_id=?", (status, ended_at, self.span_id))
-        self._event(db, f"tool.{status}", ended_at, duration_ms=duration, response_summary=summary,
+        self.event(db, f"tool.{status}", ended_at, duration_ms=duration, response_summary=summary,
                     failure_stage=stage, error=error)
 
 

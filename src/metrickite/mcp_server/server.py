@@ -273,7 +273,7 @@ def create_mcp_server(
         return acceptance.run(
             workspace["catalog"], scope, baseline, db=workspace["db_path"],
             sessions_dir=policy.directory(workspace["sessions_dir"]), strict_error=workspace["strict_error"],
-            numeric_only=numeric_only,
+            numeric_only=numeric_only, queries=workspace["engine"].queries,
         )
 
     @business_tool(annotations={"destructiveHint": False})

@@ -208,6 +208,11 @@ def timeline(
     values: list[Any] = [trace_id]
     if view == "decisions":
         clauses.append("e.event_type = 'agent.decision'")
+    elif view == "queries":
+        event_type = event_type or "query.compiled"
+        if event_type not in {"query.compiled", "query.executed", "query.failed", "query.planned", "query.validated"}:
+            raise StructuredQueryError("INVALID_EVENT_FILTER", "Use a query event type.")
+        clauses.append("e.source = 'metrickite'")
     elif view in {"calls", "errors"}:
         kinds = {"tool.failed"} if view == "errors" else {"tool.started", "tool.completed", "tool.failed"}
         event_type = event_type or ("tool.failed" if view == "errors" else "tool.started")

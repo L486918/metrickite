@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import calls
+from metrickite.tracing import calls, queries
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
 from metrickite.tracing.policy import TracePolicy, fingerprint
@@ -139,7 +139,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -289,12 +289,14 @@ class TraceStore:
             return protocol.record(db, self.policy, trace_id, events, batch_id)
 
     def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
-        if view not in {"summary", "timeline", "decisions", "calls", "errors"}:
-            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls or errors.")
+        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries"}:
+            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls, errors or queries.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
             result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
-            if view in {"calls", "errors"}:
+            if view == "queries":
+                result.update(queries.inspect(db, self.policy, trace_id, **filters))
+            elif view in {"calls", "errors"}:
                 result.update(calls.inspect(db, self.policy, trace_id, view, **filters))
             elif view != "summary":
                 result.update(protocol.timeline(db, self.policy, trace_id, view, **filters))
