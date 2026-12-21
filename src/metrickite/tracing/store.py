@@ -11,10 +11,10 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history, retention, verification
+from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history, retention, verification, telemetry
 from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
-from metrickite.tracing.context import TraceContext, normalize_id
+from metrickite.tracing.context import TraceContext, normalize_id, parse_parent
 from metrickite.tracing.policy import TracePolicy, fingerprint
 
 
@@ -176,7 +176,14 @@ class TraceStore:
         conversation_id: str | None = None, turn_id: str | None = None,
         host_name: str | None = None, host_session_id: str | None = None,
         related_trace_ids: list[str] | None = None, metadata: dict[str, Any] | None = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
+        upstream = None
+        if traceparent is not None:
+            parent_tid, upstream, flags = parse_parent(traceparent)
+            if trace_id is not None and normalize_id(trace_id) != parent_tid:
+                raise StructuredQueryError("INVALID_TRACEPARENT", "Conflicting trace IDs.")
+            trace_id = parent_tid
         context = TraceContext(uuid4().hex if trace_id is None else trace_id, turn_id=turn_id)
         related = sorted({normalize_id(value) for value in related_trace_ids or []})
         if context.trace_id in related:
@@ -185,6 +192,8 @@ class TraceStore:
             "conversation_id": conversation_id, "turn_id": turn_id, "host_name": host_name,
             "host_session_id": host_session_id, "related_trace_ids": related, "metadata": metadata or {},
         }
+        if upstream:
+            attributes["upstream_traceparent"] = traceparent
         creation_hash = fingerprint([attributes, question])
         attributes["metadata"] = self.policy.metadata(metadata)
         attributes["_creation_hash"] = creation_hash
@@ -211,6 +220,8 @@ class TraceStore:
                 """INSERT INTO spans (span_id, trace_id, operation, source, status, started_at)
                    VALUES (?, ?, 'analysis', 'metrickite', 'running', ?)""", (span_id, context.trace_id, now),
             )
+            if upstream:
+                db.execute("UPDATE spans SET parent_span_id=? WHERE span_id=?", (upstream, span_id))
             trace = _lookup(db, context.trace_id)
             _event(db, trace, "trace.started", {"turn_id": context.turn_id}, now)
             question = self.policy.protect("question", question)
@@ -287,7 +298,10 @@ class TraceStore:
             )
             event_type = "trace.resumed" if status == "running" else f"trace.{status}"
             _event(db, trace, event_type, {"from": old, "status": status, "turn_id": context.turn_id}, now)
-            return _summary(db, _lookup(db, context.trace_id), self.policy)
+            summary = _summary(db, _lookup(db, context.trace_id), self.policy)
+        if ended_at:
+            telemetry.completed(self, trace=summary)
+        return summary
 
     def run_call(
         self, call: calls.Call, arguments: dict[str, Any],
@@ -352,6 +366,12 @@ class TraceStore:
                         recording_status="failed" if recording_error else "recorded")
         if recording_error:
             response["recording_error"] = recording_error
+        else:
+            flags = call.context.trace_flags if call.context else "01"
+            response["traceparent"] = f"00-{call.trace_id or call.call_id}-{call.span_id}-{flags}"
+            exported = telemetry.completed(self, call=call)
+            if exported != "disabled":
+                response["export_status"] = exported
         return response
 
     def list_traces(self, page_size=100, cursor=None, **filters):

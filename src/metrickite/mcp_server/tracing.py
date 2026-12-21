@@ -26,10 +26,11 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         question: str | None = None,
         related_trace_ids: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
-        action: str = "create",
+        action: str = "create", traceparent: str | None = None,
     ) -> dict[str, Any]:
         """Start an analysis. Retry with the same 32-hex trace_id and creation fields.
 
+        Supply a W3C traceparent to attach this analysis to an upstream span.
         To await clarification or resume a waiting/interrupted trace, send only
         trace_id, action='wait' or 'resume', and optionally the new turn_id.
         """
@@ -38,11 +39,11 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
                 return store.start(
                     trace_id=trace_id, conversation_id=conversation_id, turn_id=turn_id,
                     host_name=host_name, host_session_id=host_session_id, question=question,
-                    related_trace_ids=related_trace_ids, metadata=metadata,
+                    related_trace_ids=related_trace_ids, metadata=metadata, traceparent=traceparent,
                 )
             if action not in {"wait", "resume"} or trace_id is None or any(
                 item is not None for item in
-                (conversation_id, host_name, host_session_id, question, related_trace_ids, metadata)
+                (conversation_id, host_name, host_session_id, question, related_trace_ids, metadata, traceparent)
             ):
                 raise StructuredQueryError(
                     "INVALID_TRACE_ACTION", "Use create, or send wait/resume with trace_id and optional turn_id.",
@@ -215,7 +216,7 @@ def business_tools(mcp: FastMCP, store: TraceStore, current: Callable[[], dict[s
 
             traced.__name__ = fn.__name__
             traced.__doc__ = (fn.__doc__ or "") + (
-                "\n\nOptional trace_context accepts trace_id, parent_span_id, host_tool_call_id, "
+                "\n\nOptional trace_context accepts W3C traceparent or trace_id, parent_span_id, host_tool_call_id, "
                 "turn_id and correlation_id. Omit it for a standalone call. Check recording_status separately."
             )
             traced.__signature__ = public

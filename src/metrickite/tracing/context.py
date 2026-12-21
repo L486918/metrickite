@@ -18,6 +18,13 @@ def normalize_id(value: str, kind: str = "trace") -> str:
     return value.lower()
 
 
+def parse_parent(value: str) -> tuple[str, str, str]:
+    if not isinstance(value, str) or not re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}", value):
+        raise StructuredQueryError("INVALID_TRACEPARENT", "Expected a W3C version 00 traceparent.")
+    _, trace_id, span_id, flags = value.split("-")
+    return normalize_id(trace_id), normalize_id(span_id, "span"), flags
+
+
 @dataclass(frozen=True)
 class TraceContext:
     trace_id: str
@@ -25,10 +32,19 @@ class TraceContext:
     host_tool_call_id: str | None = None
     turn_id: str | None = None
     correlation_id: str | None = None
+    trace_flags: str = "01"
 
     @classmethod
     def parse(cls, data: dict) -> TraceContext:
         try:
+            data = dict(data)
+            if "trace_flags" in data:
+                raise TypeError
+            if "traceparent" in data:
+                tid, sid, flags = parse_parent(data.pop("traceparent"))
+                if data.get("trace_id", tid) != tid or data.get("parent_span_id", sid) != sid:
+                    raise StructuredQueryError("INVALID_TRACEPARENT", "Conflicting trace or parent span.")
+                data.update(trace_id=tid, parent_span_id=sid, trace_flags=flags)
             return cls(**data)
         except TypeError as exc:
             raise StructuredQueryError("INVALID_TRACE_CONTEXT", "Expected trace_id and supported context fields.") from exc

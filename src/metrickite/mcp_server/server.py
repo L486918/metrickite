@@ -542,7 +542,8 @@ def create_mcp_server(
                 page_size=page_size, delivery_mode=delivery_mode, format=format,
                 amount_columns=amount_columns, store_id=store_id,
                 # Budget for the larger failure envelope before selecting rows.
-                response_fields={"frame_ref_id": "f" * 64, "call_id": "f" * 32, "span_id": "f" * 16, "trace_id": "f" * 32,
+                response_fields={"traceparent": "f" * 55, "export_status": "invalid_configuration",
+                                 "frame_ref_id": "f" * 64, "call_id": "f" * 32, "span_id": "f" * 16, "trace_id": "f" * 32,
                                  "recording_status": "failed", "recording_error": "TRACE_STORE_ERROR"},
             )
             if policy.arguments != "raw":
