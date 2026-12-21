@@ -58,6 +58,8 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
     def finish_trace(
         trace_id: str, status: str, turn_id: str | None = None, answer: str | None = None,
         answer_status: str = "proposed", answer_event_id: str | None = None,
+        claims: list[dict[str, Any]] | None = None, evidence: list[dict[str, Any]] | None = None,
+        bindings: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """End an analysis as completed, failed, cancelled, or interrupted. Only interrupted can resume.
 
@@ -69,7 +71,8 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
                 raise StructuredQueryError("INVALID_TRACE_STATUS", "Expected a finish status.",
                                            expected=sorted(FINISH_STATES))
             return store.transition(TraceContext(trace_id, turn_id=turn_id), status, answer=answer,
-                                    answer_status=answer_status, answer_event_id=answer_event_id)
+                                    answer_status=answer_status, answer_event_id=answer_event_id,
+                                    claims=claims, evidence=evidence, bindings=bindings)
         except SemanticEngineError as exc:
             return exc.to_dict()
 
@@ -84,6 +87,9 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         agent.intent or agent.assumption. For agent.decision send choice, rationale,
         basis (user_confirmation, model_definition, enterprise_policy, historical_analysis
         or agent_assumption), and confirmation_event_id for user_confirmation.
+        agent.claim takes claims [{claim_id,claim_type,value,unit}], evidence
+        [{claim_id,evidence_id,frame_ref_id,row_selector:{dimension:value},columns:[metric]}],
+        bindings [{claim_id,binding_id,answer_event_id,location_type,location,display_value,raw_value,format_spec}].
         Use agent.answer with answer and answer_status=proposed.
         Use trace.call_linked with payload call_id and optional host_tool_call_id.
         Optional event_refs refer to earlier events. For corrections use a new event_id
@@ -110,13 +116,25 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
             return exc.to_dict()
 
     @mcp.tool(annotations={"readOnlyHint": True})
+    def trace_value(
+        trace_id: str | None = None, binding_id: str | None = None, claim_id: str | None = None,
+        answer_event_id: str | None = None, location: dict[str, Any] | None = None, value: Any = None,
+    ) -> dict[str, Any]:
+        """Resolve a binding, claim or trace plus location/value. Multiple matches return candidates."""
+        try:
+            return store.trace_value(trace_id, binding_id, claim_id, answer_event_id=answer_event_id,
+                                     location=location, value=value)
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+
+    @mcp.tool(annotations={"readOnlyHint": True})
     def inspect_trace(
         trace_id: str, view: str = "summary", event_type: str | None = None,
         start_time: str | None = None, end_time: str | None = None,
         call_id: str | None = None, span_id: str | None = None,
         page_size: int = 100, cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Read summary, timeline, decisions, calls, errors, queries or lineage. Filter by [start_time, end_time),
+        """Read summary, timeline, decisions, calls, errors, queries, claims or lineage. Filter by [start_time, end_time),
         type, call or span. Calls default to tool.started, errors to tool.failed.
         Repeat filters with next_cursor. Order follows ingestion sequence.
         """

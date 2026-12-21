@@ -50,7 +50,7 @@ def test_mcp_closed_loop_investigation(
                 "start_trace",
                 "record_trace_events",
                 "finish_trace",
-                "inspect_trace", "list_traces",
+                "inspect_trace", "trace_value", "list_traces",
                 "get_frame",
             }
 

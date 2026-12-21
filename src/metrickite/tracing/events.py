@@ -58,6 +58,8 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise _invalid("A structured payload is required.")
     data = dict(raw)
+    if kind == "agent.claim":
+        return data
     if kind in _TEXT_FIELDS:
         field = _TEXT_FIELDS[kind]
         if "text" in data and field not in data:
@@ -191,6 +193,9 @@ def record(
                 link(db, event)
             _check_links(db, event)
             payload = protected(policy, kind, event["payload"])
+            if kind == "agent.claim":
+                from metrickite.tracing import claims
+                payload = claims.register(db, policy, trace_id, payload)
             db.execute(
                 """INSERT INTO events
                    (schema_version,event_id,trace_id,span_id,call_id,event_type,source,payload,

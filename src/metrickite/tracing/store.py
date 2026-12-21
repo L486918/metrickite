@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
 from metrickite.tracing import calls, frames, queries
+from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
 from metrickite.tracing.policy import TracePolicy, fingerprint
@@ -120,9 +121,17 @@ def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *,
     result["final_answer"] = delivered[-1] if delivered else None
     if not delivered and (trace["status"] in FINISH_STATES or answers):
         missing.extend(["final_answer", "answer_bindings"])
+    records = conclusions.items(db, policy, trace["trace_id"])
+    if delivered and any(c.isdigit() for c in str(delivered[-1]["answer"])) and not any(
+        b.get("answer_event_id") == delivered[-1]["event_id"] for b in records["bindings"]
+    ):
+        missing.append("answer_bindings")
+    if any(not any(e["claim_id"] == c["claim_id"] for e in records["evidence"]) for c in records["claims"]):
+        missing.append("claim_evidence")
     result.update(
         ok=True, capture_completeness="partial" if missing else "unknown",
-        missing_items=missing, unverified_claim_count=0, **calls.counts(db, trace["trace_id"]),
+        missing_items=missing, unverified_claim_count=sum(
+            c["verification_status"] == "unverified" for c in records["claims"]), **calls.counts(db, trace["trace_id"]),
     )
     return result
 
@@ -130,7 +139,8 @@ def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *,
 class TraceStore:
     """One connection per operation. Readers see a snapshot, writers serialize before lookup."""
 
-    def __init__(self, root: Path | str, policy: TracePolicy | None = None):
+    def __init__(self, root: Path | str, policy: TracePolicy | None = None, sessions: Path | None = None):
+        self.sessions = sessions
         self.policy = policy or TracePolicy()
         self.path = self.policy.directory(Path(root).resolve()) / "traces.sqlite3"
 
@@ -148,7 +158,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -214,6 +224,7 @@ class TraceStore:
     def transition(
         self, context: TraceContext, status: str, *, answer: str | None = None,
         answer_status: str = "proposed", answer_event_id: str | None = None,
+        claims=None, evidence=None, bindings=None,
     ) -> dict[str, Any]:
         with self._transaction(write=True) as db:
             trace = _lookup(db, context.trace_id)
@@ -235,6 +246,19 @@ class TraceStore:
                 (context.trace_id, answer_event_id),
             ).fetchone():
                 raise StructuredQueryError("INVALID_ANSWER", "Answer version unavailable.")
+            if claims or evidence or bindings:
+                def with_version(rows):
+                    return [({"answer_event_id": answer_event_id, **r} if answer_event_id else r)
+                            for r in rows or []]
+
+                batch = {"claims": with_version(claims), "evidence": evidence or [],
+                         "bindings": with_version(bindings)}
+                key = fingerprint([context.trace_id, batch])
+                prior = db.execute("SELECT occurred_at FROM events WHERE event_id=?", (key,)).fetchone()
+                protocol.record(db, self.policy, context.trace_id, [{
+                    "event_id": key, "event_type": "agent.claim", "schema_version": "1.0",
+                    "occurred_at": prior[0] if prior else _now(), "payload": batch,
+                }], None)
             old = trace["status"]
             if old == status:
                 return _summary(db, trace, self.policy)
@@ -336,13 +360,22 @@ class TraceStore:
             _lookup(db, trace_id)
             return protocol.record(db, self.policy, trace_id, events, batch_id)
 
+    def trace_value(self, trace_id=None, binding_id=None, claim_id=None, **filters):
+        with self._transaction(write=False) as db:
+            tid = conclusions.resolve_trace(db, normalize_id(trace_id) if trace_id else None, binding_id, claim_id)
+            summary = _summary(db, _lookup(db, tid), self.policy, include_ids=False)
+            return conclusions.lookup(db, self.policy, self.sessions, summary, binding_id=binding_id,
+                                      claim_id=claim_id, **filters)
+
     def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
-        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage"}:
+        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage", "claims"}:
             raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls, errors, queries or lineage.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
             result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
-            if view == "lineage":
+            if view == "claims":
+                result.update(conclusions.items(db, self.policy, trace_id))
+            elif view == "lineage":
                 result.update(frames.inspect(db, self.policy, trace_id, **filters))
             elif view == "queries":
                 result.update(queries.inspect(db, self.policy, trace_id, **filters))

@@ -165,7 +165,7 @@ def create_mcp_server(
     )
     mcp = FastMCP(resolved_name)
     trace_root = traces_dir or os.environ.get("METRICKITE_TRACES_DIR") or Path.cwd() / ".metrickite/traces"
-    trace_store = TraceStore(trace_root, policy)
+    trace_store = TraceStore(trace_root, policy, resolved_sessions)
     tracing.register(mcp, trace_store)
 
     business_tool = tracing.business_tools(mcp, trace_store, lambda: state)
@@ -645,7 +645,7 @@ def create_mcp_server(
             "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS if not policy.restricted),
         ]
         payload["audit_tools"] = ["audit_model", "reconcile_metric"]
-        payload["trace_tools"] = ["start_trace", "record_trace_events", "finish_trace", "inspect_trace", "list_traces", "get_frame"]
+        payload["trace_tools"] = ["start_trace", "record_trace_events", "finish_trace", "inspect_trace", "trace_value", "list_traces", "get_frame"]
         payload["audit_limits"] = acceptance.LIMITS
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
