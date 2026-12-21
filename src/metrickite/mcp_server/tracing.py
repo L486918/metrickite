@@ -55,13 +55,21 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
             return exc.to_dict()
 
     @mcp.tool()
-    def finish_trace(trace_id: str, status: str, turn_id: str | None = None) -> dict[str, Any]:
-        """End an analysis as completed, failed, cancelled, or interrupted. Only interrupted can resume."""
+    def finish_trace(
+        trace_id: str, status: str, turn_id: str | None = None, answer: str | None = None,
+        answer_status: str = "proposed", answer_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """End an analysis as completed, failed, cancelled, or interrupted. Only interrupted can resume.
+
+        Send proposed answer text and an optional immutable answer_event_id.
+        Only trusted host integrations can capture delivered output.
+        """
         try:
             if status not in FINISH_STATES:
                 raise StructuredQueryError("INVALID_TRACE_STATUS", "Expected a finish status.",
                                            expected=sorted(FINISH_STATES))
-            return store.transition(TraceContext(trace_id, turn_id=turn_id), status)
+            return store.transition(TraceContext(trace_id, turn_id=turn_id), status, answer=answer,
+                                    answer_status=answer_status, answer_event_id=answer_event_id)
         except SemanticEngineError as exc:
             return exc.to_dict()
 
@@ -76,6 +84,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         agent.intent or agent.assumption. For agent.decision send choice, rationale,
         basis (user_confirmation, model_definition, enterprise_policy, historical_analysis
         or agent_assumption), and confirmation_event_id for user_confirmation.
+        Use agent.answer with answer and answer_status=proposed.
         Use trace.call_linked with payload call_id and optional host_tool_call_id.
         Optional event_refs refer to earlier events. For corrections use a new event_id
         and top-level correction_of. The source is always agent.

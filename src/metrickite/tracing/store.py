@@ -109,8 +109,17 @@ def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *,
             )
         ]
     missing = [] if result["question"] else ["user_question"]
-    if trace["status"] == "completed":
-        missing.append("final_answer")
+    answers = []
+    for row in db.execute("""SELECT event_id,source,occurred_at,recorded_at,payload FROM events
+                             WHERE trace_id=? AND event_type='agent.answer' ORDER BY sequence_no""", scope):
+        item = dict(row)
+        item.update(protocol.protected(policy, "agent.answer", json.loads(item.pop("payload"))))
+        answers.append(item)
+    result["answers"] = answers
+    delivered = [a for a in answers if a["answer_status"] == "delivered" and a["source"] == "host"]
+    result["final_answer"] = delivered[-1] if delivered else None
+    if not delivered and (trace["status"] in FINISH_STATES or answers):
+        missing.extend(["final_answer", "answer_bindings"])
     result.update(
         ok=True, capture_completeness="partial" if missing else "unknown",
         missing_items=missing, unverified_claim_count=0, **calls.counts(db, trace["trace_id"]),
@@ -195,9 +204,37 @@ class TraceStore:
                 _event(db, trace, "user.question", {"question": question, "turn_id": turn_id}, now, source="agent")
             return _summary(db, trace, self.policy)
 
-    def transition(self, context: TraceContext, status: str) -> dict[str, Any]:
+    def host_events(self, trace_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Local trusted adapter only. The MCP tools have no source override."""
+        with self._transaction(write=True) as db:
+            tid = normalize_id(trace_id)
+            _lookup(db, tid)
+            return protocol.record(db, self.policy, tid, events, None, source="host")
+
+    def transition(
+        self, context: TraceContext, status: str, *, answer: str | None = None,
+        answer_status: str = "proposed", answer_event_id: str | None = None,
+    ) -> dict[str, Any]:
         with self._transaction(write=True) as db:
             trace = _lookup(db, context.trace_id)
+            if answer is not None:
+                key = answer_event_id or fingerprint([context.trace_id, context.turn_id, answer, answer_status])
+                prior = db.execute("SELECT occurred_at FROM events WHERE event_id=?", (key,)).fetchone()
+                payload = {"answer": answer, "answer_status": answer_status}
+                if context.turn_id:
+                    payload["turn_id"] = context.turn_id
+                protocol.record(db, self.policy, context.trace_id, [{
+                    "event_id": key, "event_type": "agent.answer", "schema_version": "1.0",
+                    "occurred_at": prior[0] if prior else _now(), "payload": payload,
+                }], None)
+                answer_event_id = key
+            elif answer_status != "proposed":
+                raise StructuredQueryError("INVALID_TRACE_EVENT", "Only a host can capture delivered answers.")
+            if answer_event_id and not db.execute(
+                "SELECT 1 FROM events WHERE trace_id=? AND event_id=? AND event_type='agent.answer'",
+                (context.trace_id, answer_event_id),
+            ).fetchone():
+                raise StructuredQueryError("INVALID_ANSWER", "Answer version unavailable.")
             old = trace["status"]
             if old == status:
                 return _summary(db, trace, self.policy)

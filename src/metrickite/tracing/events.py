@@ -65,6 +65,10 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
         if not _text(data.get(field)):
             raise _invalid(f"Provide a nonempty {field}.")
         allowed = {field}
+    elif kind == "agent.answer":
+        allowed = {"answer", "answer_status"}
+        if not _text(data.get("answer")) or data.setdefault("answer_status", "proposed") not in ("proposed", "delivered"):
+            raise _invalid("Provide answer and a valid answer_status.")
     elif kind == "trace.call_linked":
         allowed = {"call_id", "host_tool_call_id"}
         if not _text(data.get("call_id")):
@@ -88,6 +92,8 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
 
 
 def protected(policy: TracePolicy, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+    if kind == "agent.answer":
+        return {**data, "answer": policy.protect("answer", data["answer"])}
     if kind == "result.delivered":
         return {**data, "delivery_spec": policy.delivery(data["delivery_spec"])}
     if kind == "tool.started":
@@ -103,13 +109,13 @@ def protected(policy: TracePolicy, kind: str, data: dict[str, Any]) -> dict[str,
     return {k: v if k in links else policy.protect(group, v) for k, v in data.items()}
 
 
-def _normalize(trace_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize(trace_id: str, raw: dict[str, Any], source: str) -> dict[str, Any]:
     if not _text(raw.get("event_id")) or not _text(raw.get("event_type")):
         raise _invalid("Provide event_id and event_type.")
     version = raw.get("schema_version")
     if not _text(version) or not re.fullmatch(r"1\.[0-9]+", version):
         raise StructuredQueryError("UNSUPPORTED_EVENT_VERSION", "Expected schema_version 1.x.")
-    if raw.get("source", "agent") != "agent" or set(raw) - _FIELDS:
+    if raw.get("source", source) != source or set(raw) - _FIELDS:
         raise _invalid("Only agent events may be reported on this channel.")
     if "trace_id" in raw and (not _text(raw["trace_id"]) or normalize_id(raw["trace_id"]) != trace_id):
         raise _invalid("Event trace_id must match the batch.")
@@ -120,8 +126,11 @@ def _normalize(trace_id: str, raw: dict[str, Any]) -> dict[str, Any]:
             raise _invalid(f"Invalid {key}.")
     if raw["event_type"] == "trace.call_linked" and "call_id" in raw and isinstance(raw.get("payload"), dict):
         raw = {**raw, "payload": {"call_id": raw["call_id"], **raw["payload"]}}
+    if (source != "host" and raw["event_type"] == "agent.answer"
+            and isinstance(raw.get("payload"), dict) and raw["payload"].get("answer_status") == "delivered"):
+        raise _invalid("Only the trusted host may report delivered answers.")
     return {
-        **raw, "trace_id": trace_id, "source": "agent", "occurred_at": utc(raw.get("occurred_at")),
+        **raw, "trace_id": trace_id, "source": source, "occurred_at": utc(raw.get("occurred_at")),
         "payload": _payload(raw["event_type"], raw.get("payload")),
         "metadata": raw.get("metadata", {}),
     }
@@ -153,7 +162,7 @@ def _check_links(db: sqlite3.Connection, event: dict[str, Any]) -> None:
 
 def record(
     db: sqlite3.Connection, policy: TracePolicy, trace_id: str,
-    events: list[dict[str, Any]], batch_id: str | None,
+    events: list[dict[str, Any]], batch_id: str | None, *, source: str = "agent",
 ) -> dict[str, Any]:
     if not events or (batch_id is not None and not _text(batch_id)):
         raise _invalid("Expected a nonempty batch and a valid optional batch_id.")
@@ -163,7 +172,7 @@ def record(
             raise StructuredQueryError("INVALID_TRACE_EVENT", "Each event must be an object.",
                                        details={"index": index, "event_id": None})
         try:
-            event = _normalize(trace_id, raw)
+            event = _normalize(trace_id, raw, source)
             key = event["event_id"]
             digest = fingerprint(event)
             digests.append(digest)
@@ -185,9 +194,9 @@ def record(
             db.execute(
                 """INSERT INTO events
                    (schema_version,event_id,trace_id,span_id,call_id,event_type,source,payload,
-                    occurred_at,recorded_at,metadata) VALUES (?,?,?,?,?,?,'agent',?,?,?,?)""",
+                    occurred_at,recorded_at,metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (event["schema_version"], key, trace_id, event.get("span_id"), event.get("call_id"),
-                 kind, json.dumps(payload), event["occurred_at"], datetime.now(timezone.utc).isoformat(),
+                 kind, source, json.dumps(payload), event["occurred_at"], datetime.now(timezone.utc).isoformat(),
                  json.dumps(policy.metadata(event["metadata"]))),
             )
             db.execute("INSERT INTO event_receipts VALUES (?,?,?)", (key, digest, event.get("correction_of")))
