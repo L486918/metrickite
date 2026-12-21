@@ -87,6 +87,8 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         agent.intent or agent.assumption. For agent.decision send choice, rationale,
         basis (user_confirmation, model_definition, enterprise_policy, historical_analysis
         or agent_assumption), and confirmation_event_id for user_confirmation.
+        agent.transform takes transform_id, operation, output_id, parameters and inputs
+        (one frame_ref_id, batch_id, transform_id or output_id per input).
         agent.artifact needs artifact_id, name, version, kind (csv/excel/html/chart), content_base64.
         agent.claim takes claims [{claim_id,claim_type,value,unit}], evidence
         [{claim_id,evidence_id,frame_ref_id,row_selector:{dimension:value},columns:[metric]}],

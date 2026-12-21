@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from metrickite.errors import SemanticEngineError, StructuredQueryError
-from metrickite.tracing import frames, queries
+from metrickite.tracing import frames, queries, transforms
 from metrickite.tracing.events import protected
 
 SCHEMA = """
@@ -191,12 +191,15 @@ def lookup(db, policy, sessions, summary, *, binding_id=None, claim_id=None, loc
             sources.append(source(db, policy, sessions, ev, gaps))
         else:
             sources.append(ev)
-            gaps.append("missing_frame_ref")
+            if not ev.get("transform_id"):
+                gaps.append("missing_frame_ref")
+    graph = transforms.expand(db, policy, tid, [e["transform_id"] for e in evidence if e.get("transform_id")])
+    gaps.extend(graph.pop("gaps"))
     context = []
     for row in db.execute("""SELECT event_id,event_type,payload,source FROM events WHERE trace_id=?
                              AND event_type IN ('agent.decision','agent.assumption','user.clarification',
                              'agent.clarification') ORDER BY sequence_no""", (tid,)):
         context.append({**dict(row), "payload": protected(policy, row["event_type"], json.loads(row["payload"]))})
-    return {"ok": True, "trace_id": tid, "question": summary["question"], "context": context,
+    return {**graph, "ok": True, "trace_id": tid, "question": summary["question"], "context": context,
             "answers": summary["answers"], "claim": claim, "bindings": matches, "evidence": sources,
             "verification_status": claim["verification_status"], "gaps": list(dict.fromkeys(gaps))}

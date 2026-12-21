@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import artifacts as files, calls, frames, queries
+from metrickite.tracing import artifacts as files, calls, frames, queries, transforms
 from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
@@ -158,7 +158,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA + transforms.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -388,6 +388,7 @@ class TraceStore:
             elif view == "claims":
                 result.update(conclusions.items(db, self.policy, trace_id))
             elif view == "lineage":
+                result.update(transforms.expand(db, self.policy, trace_id))
                 result.update(frames.inspect(db, self.policy, trace_id, **filters))
             elif view == "queries":
                 result.update(queries.inspect(db, self.policy, trace_id, **filters))
