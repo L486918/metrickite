@@ -21,6 +21,7 @@ from metrickite.runtime.engine import AnalysisEngine
 from metrickite.runtime.executor import DuckDBExecutor, to_json_scalar
 from metrickite.runtime.session import SessionStore
 from metrickite.tracing.queries import QueryLog
+from metrickite.tracing.frames import FrameLog
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 
 
@@ -361,7 +362,7 @@ def _compare_scope(
 def reconcile_scopes(
     catalog: CompiledSemanticCatalog, request: AuditRequest, reports: list[dict], *,
     db: str | Path | None, baseline: str | Path | dict, sessions_dir: str | Path,
-    inventory: dict, queries: QueryLog | None = None,
+    inventory: dict, queries: QueryLog | None = None, frames: FrameLog | None = None,
 ) -> tuple[str | None, list[dict]]:
     """Use only plans produced by this audit. Scope text never selects a file or SQL to run."""
     export, digest = _load_baseline(baseline)
@@ -390,7 +391,7 @@ def reconcile_scopes(
             return blocked("DATA_VERSION_MISMATCH")
         database = inventory["database"] if inventory["source_type"] == "duckdb" else None
         executor = DuckDBExecutor(db if database else None, reject_nonfinite=True)
-        engine = AnalysisEngine(catalog, executor, SessionStore(sessions_dir), queries=queries)
+        engine = AnalysisEngine(catalog, executor, SessionStore(sessions_dir, frames=frames), queries=queries)
         results = []
         for scope, report in zip(request.scopes, reports, strict=True):
             references = [r for r in export.cases if r.scope == scope.name]
@@ -410,10 +411,11 @@ def reconcile_scopes(
 def reconcile_metric(
     catalog: CompiledSemanticCatalog, scope: AuditRequest | dict, *,
     db: str | Path, baseline: str | Path | dict, sessions_dir: str | Path = ".metrickite/sessions",
-    queries: QueryLog | None = None,
+    queries: QueryLog | None = None, frames: FrameLog | None = None,
 ) -> dict[str, Any]:
     """Return numeric checks only. Use audit_model for the full business decision."""
-    report = audit_model(catalog, scope, db=db, baseline=baseline, sessions_dir=sessions_dir, queries=queries)
+    report = audit_model(catalog, scope, db=db, baseline=baseline, sessions_dir=sessions_dir,
+                         queries=queries, frames=frames)
     scopes = [
         {"name": item["name"], "status": check["status"], **check["evidence"]}
         for item in report["scopes"]

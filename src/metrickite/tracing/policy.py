@@ -128,6 +128,12 @@ class TracePolicy:
             result["raw_yaml"] = self.protect("sql", args.get("raw_yaml"))
         return result
 
+    def delivery(self, spec: dict[str, Any]) -> dict[str, Any]:
+        result = dict(spec)
+        for key in ("filters", "order_by", "cursor", "next_cursor"):
+            result[key] = self.protect("arguments", result.get(key))
+        return result
+
     def call_summary(self, summary: dict[str, Any]) -> dict[str, Any]:
         result = dict(summary)
         for key in ("metric_definition", "candidates"):

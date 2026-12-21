@@ -439,6 +439,8 @@ class AnalysisEngine:
         return df, {
             "execution_source": "semantic",
             "query": query,
+            "sql_refs": [s["sql_id"] for s in self.queries.statements
+                         if s["query_ref"] == statement["query_ref"]] if self.queries and statement else [],
             "compiled_sql": sql,
             "business_scope": scope,
             "limit_truncated": limited,

@@ -24,6 +24,7 @@ from metrickite.runtime.engine import AnalysisEngine
 from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.session import SessionStore
 from metrickite.tracing.queries import QueryLog
+from metrickite.tracing.frames import FrameLog
 from metrickite.semantic.catalog import CompiledMetric, CompiledSemanticCatalog
 
 
@@ -470,7 +471,7 @@ def audit_model(
     db: str | Path | None = None,
     baseline: str | Path | dict | None = None,
     sessions_dir: str | Path = ".metrickite/sessions",
-    queries: QueryLog | None = None,
+    queries: QueryLog | None = None, frames: FrameLog | None = None,
 ) -> dict[str, Any]:
     """Check only declared scopes. A completed audit does not imply acceptance.
 
@@ -511,7 +512,7 @@ def audit_model(
 
         version, comparisons = reconcile_scopes(
             catalog, request, scopes, db=db, baseline=baseline, sessions_dir=sessions_dir,
-            inventory=inventory["evidence"], queries=queries,
+            inventory=inventory["evidence"], queries=queries, frames=frames,
         )
     for item, comparison in zip(scopes, comparisons, strict=True):
         state = comparison.pop("status")

@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from metrickite import audit, reconciliation
 from metrickite.errors import SemanticEngineError
 from metrickite.tracing.queries import QueryLog
+from metrickite.tracing.frames import FrameLog
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 
 
@@ -139,7 +140,7 @@ def _project(report: _Record, numeric_only: bool) -> None:
 def run(
     catalog: CompiledSemanticCatalog, scope: _Record | None, baseline: _Record | None, *,
     db: str, sessions_dir: Path, strict_error: str | None, numeric_only: bool,
-    queries: QueryLog | None = None,
+    queries: QueryLog | None = None, frames: FrameLog | None = None,
 ) -> _Record:
     """Run against one loaded workspace. Only the workspace can supply paths."""
 
@@ -190,7 +191,7 @@ def run(
         operation = reconciliation.reconcile_metric if numeric_only else audit.audit_model
         report = operation(
             catalog, request, db=None if db == ":memory:" else db,
-            baseline=baseline, sessions_dir=sessions_dir, queries=queries,
+            baseline=baseline, sessions_dir=sessions_dir, queries=queries, frames=frames,
         )
         _project(report, numeric_only)
         if _size(report) > LIMITS["report_bytes"]:

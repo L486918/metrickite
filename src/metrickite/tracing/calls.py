@@ -15,6 +15,7 @@ from metrickite.tracing.context import TraceContext
 from metrickite.tracing.events import timeline
 from metrickite.tracing.policy import TracePolicy
 from metrickite.tracing.queries import QueryLog
+from metrickite.tracing.frames import FrameLog
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -72,6 +73,7 @@ class Call:
     start_clock: float = field(default_factory=monotonic)
     context: TraceContext | None = None
     queries: QueryLog = field(default_factory=QueryLog)
+    frames: FrameLog = field(default_factory=FrameLog)
 
     @property
     def trace_id(self) -> str | None:
@@ -100,12 +102,14 @@ class Call:
         )
         self.event(db, "tool.started", self.started_at, arguments=arguments)
 
-    def finish(self, db: sqlite3.Connection, result: dict[str, Any], policy: TracePolicy) -> None:
-        ended_at = _now()
+    def finish(self, db: sqlite3.Connection, result: dict[str, Any], policy: TracePolicy) -> dict[str, str]:
         duration = round((monotonic() - self.start_clock) * 1000, 3)
         status = "completed" if result["ok"] else "failed"
         self.queries.save(db, self, policy, result)
+        references = self.frames.save(db, self, policy, result)
+        ended_at = _now()
         summary = {k: result[k] for k in _SUMMARY_FIELDS if k in result}
+        summary.update(references)
         if result["ok"] and self.tool_name == "load_workspace":
             self.event(db, "workspace.loaded", ended_at, workspace_id=self.workspace_id, **summary)
         elif result["ok"] and self.tool_name == "search_metrics":
@@ -130,6 +134,7 @@ class Call:
         db.execute("UPDATE spans SET status=?, ended_at=? WHERE span_id=?", (status, ended_at, self.span_id))
         self.event(db, f"tool.{status}", ended_at, duration_ms=duration, response_summary=summary,
                     failure_stage=stage, error=error)
+        return references
 
 
 def counts(db: sqlite3.Connection, trace_id: str) -> dict[str, Any]:

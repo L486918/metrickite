@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import calls, queries
+from metrickite.tracing import calls, frames, queries
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
 from metrickite.tracing.policy import TracePolicy, fingerprint
@@ -139,7 +139,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -270,7 +270,8 @@ class TraceStore:
         if not recording_error:
             try:
                 with self._transaction(write=True) as db:
-                    call.finish(db, result, self.policy)
+                    references = call.finish(db, result, self.policy)
+                result.update(references)
             except ExecutionError as exc:
                 recording_error = exc.code
         response = result
@@ -279,6 +280,10 @@ class TraceStore:
         if recording_error:
             response["recording_error"] = recording_error
         return response
+
+    def resolve_frame(self, frame_ref_id: str) -> sqlite3.Row:
+        with self._transaction(write=False) as db:
+            return frames.resolve(db, frame_ref_id)
 
     def record_events(
         self, trace_id: str, events: list[dict[str, Any]], batch_id: str | None = None,
@@ -289,12 +294,14 @@ class TraceStore:
             return protocol.record(db, self.policy, trace_id, events, batch_id)
 
     def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
-        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries"}:
-            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls, errors or queries.")
+        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage"}:
+            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls, errors, queries or lineage.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
             result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
-            if view == "queries":
+            if view == "lineage":
+                result.update(frames.inspect(db, self.policy, trace_id, **filters))
+            elif view == "queries":
                 result.update(queries.inspect(db, self.policy, trace_id, **filters))
             elif view in {"calls", "errors"}:
                 result.update(calls.inspect(db, self.policy, trace_id, view, **filters))

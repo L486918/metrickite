@@ -84,6 +84,8 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
 
 
 def protected(policy: TracePolicy, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+    if kind == "result.delivered":
+        return {**data, "delivery_spec": policy.delivery(data["delivery_spec"])}
     if kind == "tool.started":
         return {**data, "arguments": policy.call_arguments(data["tool_name"], data.get("arguments"))}
     if kind in {"tool.completed", "tool.failed", "metric.searched", "metric.described"}:
@@ -208,6 +210,9 @@ def timeline(
     values: list[Any] = [trace_id]
     if view == "decisions":
         clauses.append("e.event_type = 'agent.decision'")
+    elif view == "lineage":
+        clauses.append("e.source = 'metrickite'")
+        clauses.append("e.event_type IN ('frame.created','frame.derived','frame.read','frame.reused','result.delivered')")
     elif view == "queries":
         event_type = event_type or "query.compiled"
         if event_type not in {"query.compiled", "query.executed", "query.failed", "query.planned", "query.validated"}:

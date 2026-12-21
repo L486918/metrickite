@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 from metrickite.errors import ExecutionError
 from metrickite.runtime.executor import to_json_scalar
 from metrickite.tracing.policy import MASK, TracePolicy
+from metrickite.tracing.frames import FrameLog
 
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -37,9 +38,10 @@ class SessionStore:
 
     def __init__(
         self, base_dir: Path | str = Path(".metrickite/sessions"), *, create: bool = True,
-        policy: TracePolicy | None = None,
+        policy: TracePolicy | None = None, frames: FrameLog | None = None,
     ) -> None:
         self.policy = policy or TracePolicy()
+        self.frames = frames
         self.base_dir = self.policy.directory(Path(base_dir))
         if create:
             self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -129,6 +131,7 @@ class SessionStore:
         business_scope: dict[str, Any] | None = None,
         limit_truncated: bool | None = None,
         limit_probe_sql: str | None = None,
+        sql_refs: list[str] | None = None,
     ) -> dict[str, Any]:
         sid = self.ensure_session(session_id)
         s_dir = self._session_dir(sid)
@@ -159,10 +162,19 @@ class SessionStore:
                 "parquet_path": str(parquet_path),
                 "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
+            if sql_refs:
+                meta["sql_refs"] = sql_refs
+            if self.frames:
+                meta["generation_id"] = uuid.uuid4().hex
+            if self.frames and parquet_path.is_file():
+                with parquet_path.open("rb") as stream:
+                    meta["content_hash"] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
             meta = self.policy.frame_metadata(meta)
             pending.write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+        if self.frames:
+            self.frames.observe("created", self.store_id, self.base_dir, meta)
         return meta
 
     def load_frame(
@@ -200,8 +212,10 @@ class SessionStore:
             raise ExecutionError("FRAME_UNAVAILABLE", "Saved rows unavailable under this policy.")
         meta = self.policy.frame_metadata(meta)
         with parquet_path.open("rb") as stream:
-            if include_content_hash:
+            if include_content_hash or self.frames:
                 meta["content_hash"] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+                if self.frames:
+                    self.frames.validate_reference(self.store_id, meta)
                 stream.seek(0)
             df = pq.read_table(stream).to_pandas(integer_object_nulls=True)
         if (
@@ -225,6 +239,8 @@ class SessionStore:
                 if not values.empty and isinstance(values.iloc[0], Decimal):
                     if all(Decimal(str(float(v))) == v for v in values):
                         df[col] = df[col].astype(float)
+        if self.frames:
+            self.frames.observe("read", self.store_id, self.base_dir, meta)
         return df, meta
 
     def list_frames(self, session_id: str) -> list[dict[str, Any]]:

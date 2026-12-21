@@ -273,7 +273,7 @@ def create_mcp_server(
         return acceptance.run(
             workspace["catalog"], scope, baseline, db=workspace["db_path"],
             sessions_dir=policy.directory(workspace["sessions_dir"]), strict_error=workspace["strict_error"],
-            numeric_only=numeric_only, queries=workspace["engine"].queries,
+            numeric_only=numeric_only, queries=workspace["engine"].queries, frames=workspace["frames"],
         )
 
     @business_tool(annotations={"destructiveHint": False})
@@ -494,8 +494,8 @@ def create_mcp_server(
     @business_tool(annotations={"readOnlyHint": True})
     def get_frame(
         workspace: dict[str, Any],
-        session_id: str,
-        frame_id: str,
+        session_id: str | None = None,
+        frame_id: str | None = None,
         columns: list[str] | None = None,
         filters: list[dict[str, Any]] | None = None,
         order_by: list[dict[str, Any]] | None = None,
@@ -505,9 +505,11 @@ def create_mcp_server(
         format: str = "raw",
         amount_columns: list[str] | None = None,
         store_id: str | None = None,
+        frame_ref_id: str | None = None,
     ) -> dict[str, Any]:
         """Read a saved Parquet frame in the current session store, even in standby.
 
+        Pass frame_ref_id alone, or session_id and frame_id together.
         Pass the returned store_id to reject a workspace switch to another store.
         Use preview (50 rows), page with page_size, or full. For next_cursor repeat
         the same selection and pass it as cursor. Filters use {field, op, value}
@@ -516,13 +518,31 @@ def create_mcp_server(
         selection_complete covers the requested rows, result_complete the original query.
         """
         try:
+            directory = workspace["sessions_dir"]
+            if frame_ref_id is not None:
+                if session_id is not None or frame_id is not None or store_id is not None:
+                    return {"ok": False, "code": "INVALID_FRAME_REFERENCE",
+                            "message": "Use frame_ref_id alone or give session_id and frame_id."}
+                origin = trace_store.resolve_frame(frame_ref_id)
+                if not policy.restricted and origin["directory"]:
+                    directory = Path(origin["directory"])
+                session_id, frame_id = origin["session_id"], origin["frame_id"]
+                store_id = origin["store_id"]
+                if not origin["content_hash"]:
+                    return {"ok": False, "code": "FRAME_UNAVAILABLE", "message": "No saved rows available."}
+            elif session_id is None or frame_id is None:
+                return {"ok": False, "code": "INVALID_FRAME_REFERENCE",
+                        "message": "Provide session_id and frame_id together or a frame_ref_id."}
+            frames = workspace["frames"]
+            frames.cursor = cursor
+            frames.expected_ref = frame_ref_id
             result = read_frame(
-                SessionStore(workspace["sessions_dir"], create=False, policy=policy), session_id, frame_id,
+                SessionStore(directory, create=False, policy=policy, frames=frames), session_id, frame_id,
                 columns=columns, filters=filters, order_by=order_by, cursor=cursor,
                 page_size=page_size, delivery_mode=delivery_mode, format=format,
                 amount_columns=amount_columns, store_id=store_id,
                 # Budget for the larger failure envelope before selecting rows.
-                response_fields={"call_id": "f" * 32, "span_id": "f" * 16, "trace_id": "f" * 32,
+                response_fields={"frame_ref_id": "f" * 64, "call_id": "f" * 32, "span_id": "f" * 16, "trace_id": "f" * 32,
                                  "recording_status": "failed", "recording_error": "TRACE_STORE_ERROR"},
             )
             if policy.arguments != "raw":
