@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 import uuid
 
 import pandas as pd
@@ -80,14 +81,38 @@ class SessionStore:
         s_dir.mkdir(parents=True, exist_ok=True)
         return session_id
 
-    def _next_frame_id(self, s_dir: Path) -> str:
+    @contextmanager
+    def _reserve_frame(self, s_dir: Path) -> Iterator[tuple[str, Path]]:
+        """Reserve an ID across server processes and publish metadata only when complete."""
         max_num = 0
         for meta_path in s_dir.glob("f_*.meta.json"):
             stem = meta_path.name.removesuffix(".meta.json")
             suffix = stem[2:]
             if suffix.isdigit():
                 max_num = max(max_num, int(suffix))
-        return f"f_{max_num + 1:03d}"
+        while True:
+            max_num += 1
+            frame_id = f"f_{max_num:03d}"
+            pending = s_dir / f".{frame_id}.pending"
+            try:
+                pending.touch(exist_ok=False)
+            except FileExistsError:
+                continue
+            published = False
+            try:
+                meta = s_dir / f"{frame_id}.meta.json"
+                parquet = s_dir / f"{frame_id}.parquet"
+                if meta.is_symlink() or parquet.is_symlink():
+                    raise ExecutionError("FRAME_NOT_FOUND", "Frame unavailable in this session store.")
+                if meta.exists() or parquet.exists():
+                    continue  # another writer finished between the scan and the reservation
+                yield frame_id, pending
+                pending.replace(meta)
+                published = True
+                return
+            finally:
+                if not published:
+                    pending.unlink(missing_ok=True)
 
     def save_frame(
         self,
@@ -107,42 +132,37 @@ class SessionStore:
     ) -> dict[str, Any]:
         sid = self.ensure_session(session_id)
         s_dir = self._session_dir(sid)
-        frame_id = self._next_frame_id(s_dir)
+        with self._reserve_frame(s_dir) as (frame_id, pending):
+            parquet_path = s_dir / f"{frame_id}.parquet"
+            if self.policy.results in {"raw", "redacted"}:
+                stored = df if self.policy.results == "raw" else pd.DataFrame(MASK, index=df.index, columns=df.columns)
+                table = pa.Table.from_pandas(stored, preserve_index=False)
+                pq.write_table(table, parquet_path)
 
-        parquet_path = s_dir / f"{frame_id}.parquet"
-        meta_path = s_dir / f"{frame_id}.meta.json"
-
-        if parquet_path.is_symlink() or meta_path.is_symlink():
-            raise ExecutionError("FRAME_NOT_FOUND", "Frame unavailable in this session store.")
-        if self.policy.results in {"raw", "redacted"}:
-            stored = df if self.policy.results == "raw" else pd.DataFrame(MASK, index=df.index, columns=df.columns)
-            table = pa.Table.from_pandas(stored, preserve_index=False)
-            pq.write_table(table, parquet_path)
-
-        meta: dict[str, Any] = {
-            "frame_id": frame_id,
-            "session_id": sid,
-            "operation": operation,
-            "catalog_version": catalog_version,
-            "query": _json_sanitize(query or {}),
-            "compiled_sql": compiled_sql,
-            "execution_source": execution_source or ("independent_sql" if compiled_sql else "unknown"),
-            "business_scope": _json_sanitize(business_scope or {}),
-            "query_limit": (query or {}).get("limit"),
-            "limit_probe_sql": limit_probe_sql,
-            "limit_truncated": limit_truncated,
-            "frame_complete": None if limit_truncated is None else not limit_truncated,
-            "parent_frame_ids": list(parent_frame_ids or []),
-            "summary": _json_sanitize(summary or {}),
-            "columns": [str(c) for c in df.columns],
-            "row_count": int(len(df)),
-            "parquet_path": str(parquet_path),
-            "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        }
-        meta = self.policy.frame_metadata(meta)
-        meta_path.write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+            meta: dict[str, Any] = {
+                "frame_id": frame_id,
+                "session_id": sid,
+                "operation": operation,
+                "catalog_version": catalog_version,
+                "query": _json_sanitize(query or {}),
+                "compiled_sql": compiled_sql,
+                "execution_source": execution_source or ("independent_sql" if compiled_sql else "unknown"),
+                "business_scope": _json_sanitize(business_scope or {}),
+                "query_limit": (query or {}).get("limit"),
+                "limit_probe_sql": limit_probe_sql,
+                "limit_truncated": limit_truncated,
+                "frame_complete": None if limit_truncated is None else not limit_truncated,
+                "parent_frame_ids": list(parent_frame_ids or []),
+                "summary": _json_sanitize(summary or {}),
+                "columns": [str(c) for c in df.columns],
+                "row_count": int(len(df)),
+                "parquet_path": str(parquet_path),
+                "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            meta = self.policy.frame_metadata(meta)
+            pending.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         return meta
 
     def load_frame(

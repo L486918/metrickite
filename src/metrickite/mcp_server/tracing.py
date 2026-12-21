@@ -88,8 +88,9 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         call_id: str | None = None, span_id: str | None = None,
         page_size: int = 100, cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Read summary, timeline or decisions. Filter events by [start_time, end_time),
-        type, call or span. Repeat filters with next_cursor. Order follows ingestion sequence.
+        """Read summary, timeline, decisions, calls or errors. Filter by [start_time, end_time),
+        type, call or span. Calls default to tool.started, errors to tool.failed.
+        Repeat filters with next_cursor. Order follows ingestion sequence.
         """
         try:
             return store.inspect(

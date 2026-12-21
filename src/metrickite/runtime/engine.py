@@ -439,6 +439,7 @@ class AnalysisEngine:
         session_id: str | None = None,
         limit: int = 1000,
     ) -> dict[str, Any]:
+        stage = "validation"
         try:
             mq = self._build_metric_query(
                 metrics=metrics,
@@ -454,15 +455,19 @@ class AnalysisEngine:
                 limit=limit,
             )
             plan = self.planner.plan(mq)
+            stage = "execution"
             df, lineage = self._execute_plan(plan)
+            stage = "frame_persistence"
             sid = self.session_store.ensure_session(session_id)
             meta = self.session_store.save_frame(
                 sid, df, operation="query_metrics", catalog_version=self.catalog.version_hash, **lineage
             )
+            stage = "delivery"
             return frame_payload(df, meta, max_rows=MAX_PREVIEW_ROWS)
         except SemanticEngineError as exc:
             return {
                 **exc.to_dict(),
+                "failure_stage": "compilation" if stage == "execution" and isinstance(exc, StructuredQueryError) else stage,
                 "execution_source": "semantic",
                 "semantic_success": False,
                 "blocked": True,
@@ -470,10 +475,16 @@ class AnalysisEngine:
             }
         except ValidationError as exc:
             return {
+                "failure_stage": stage,
                 "ok": False, "execution_source": "semantic", "semantic_success": False,
                 "blocked": True, "code": "INVALID_QUERY", "message": str(exc),
                 "repair_hint": "Verify the requested metrics and a limit between 1 and 10000.",
             }
+        except Exception as exc:
+            if stage != "frame_persistence":
+                raise
+            return {"ok": False, "code": "FRAME_WRITE_FAILED", "failure_stage": stage,
+                    "error_type": type(exc).__name__, "message": "Could not save the query frame."}
 
     @staticmethod
     def _analysis_lineage(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:

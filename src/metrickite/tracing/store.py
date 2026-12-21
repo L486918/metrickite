@@ -7,10 +7,11 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
-from metrickite.errors import ExecutionError, StructuredQueryError
+from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
+from metrickite.tracing import calls
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
 from metrickite.tracing.policy import TracePolicy, fingerprint
@@ -112,7 +113,7 @@ def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *,
         missing.append("final_answer")
     result.update(
         ok=True, capture_completeness="partial" if missing else "unknown",
-        missing_items=missing, unverified_claim_count=0,
+        missing_items=missing, unverified_claim_count=0, **calls.counts(db, trace["trace_id"]),
     )
     return result
 
@@ -138,7 +139,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -216,6 +217,59 @@ class TraceStore:
             _event(db, trace, event_type, {"from": old, "status": status, "turn_id": context.turn_id}, now)
             return _summary(db, _lookup(db, context.trace_id), self.policy)
 
+    def run_call(
+        self, tool_name: str, workspace_id: str, arguments: dict[str, Any],
+        trace_context: dict[str, Any] | None, invoke: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Commit the start before executing. A failed trace write cannot undo a query."""
+        call = calls.Call(tool_name, workspace_id)
+        rejected = None
+        recording_error = None
+        try:
+            if trace_context is not None:
+                call.context = TraceContext.parse(trace_context)
+        except StructuredQueryError as exc:
+            rejected = exc
+
+        try:
+            with self._transaction(write=True) as db:
+                parent = None
+                if call.context:
+                    try:
+                        parent = calls.resolve(db, call.context)
+                    except StructuredQueryError as exc:
+                        # Keep the rejected invocation standalone. Never write into another trace.
+                        call.context = None
+                        rejected = exc
+                call.start(db, parent, self.policy.protect("arguments", arguments))
+        except ExecutionError as exc:
+            recording_error = exc.code
+
+        if rejected:
+            result = {**rejected.to_dict(), "failure_stage": "trace_context"}
+        else:
+            try:
+                result = invoke()
+            except SemanticEngineError as exc:
+                result = {**exc.to_dict(), "failure_stage": "execution"}
+            except Exception as exc:
+                result = {"ok": False, "code": "TOOL_EXECUTION_FAILED", "error_type": type(exc).__name__,
+                          "message": "Tool execution failed.", "failure_stage": "execution"}
+        if not recording_error:
+            try:
+                with self._transaction(write=True) as db:
+                    call.finish(db, result)
+            except ExecutionError as exc:
+                recording_error = exc.code
+        response = self.policy.response(result)
+        if not result["ok"]:
+            response["failure_stage"] = result["failure_stage"]
+        response.update(call_id=call.call_id, span_id=call.span_id, trace_id=call.trace_id,
+                        recording_status="failed" if recording_error else "recorded")
+        if recording_error:
+            response["recording_error"] = recording_error
+        return response
+
     def record_events(
         self, trace_id: str, events: list[dict[str, Any]], batch_id: str | None = None,
     ) -> dict[str, Any]:
@@ -225,11 +279,13 @@ class TraceStore:
             return protocol.record(db, self.policy, trace_id, events, batch_id)
 
     def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
-        if view not in {"summary", "timeline", "decisions"}:
-            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline or decisions.")
+        if view not in {"summary", "timeline", "decisions", "calls", "errors"}:
+            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls or errors.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
             result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
-            if view != "summary":
+            if view in {"calls", "errors"}:
+                result.update(calls.inspect(db, self.policy, trace_id, view, **filters))
+            elif view != "summary":
                 result.update(protocol.timeline(db, self.policy, trace_id, view, **filters))
             return result

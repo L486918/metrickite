@@ -15,6 +15,12 @@ if str(ROOT_DIR) not in sys.path:
 from tests.fixtures.builders import build_commerce_warehouse
 
 
+@pytest.fixture(autouse=True)
+def isolate_trace_store(tmp_path, monkeypatch):
+    """Real tool calls in tests must never append to a developer's local trace history."""
+    monkeypatch.setenv("METRICKITE_TRACES_DIR", str(tmp_path / "test-traces"))
+
+
 @pytest.fixture(scope="session")
 def warehouse_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Create a deterministic temporary DuckDB warehouse once per test session."""

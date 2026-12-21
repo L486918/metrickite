@@ -84,6 +84,8 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
 
 
 def protected(policy: TracePolicy, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+    if kind == "tool.started":
+        return {**data, "arguments": policy.protect("arguments", data.get("arguments"))}
     if kind not in _TEXT_FIELDS and kind != "agent.decision":
         return data
     group = "question" if kind == "user.question" else (
@@ -204,6 +206,12 @@ def timeline(
     values: list[Any] = [trace_id]
     if view == "decisions":
         clauses.append("e.event_type = 'agent.decision'")
+    elif view in {"calls", "errors"}:
+        kinds = {"tool.failed"} if view == "errors" else {"tool.started", "tool.completed", "tool.failed"}
+        event_type = event_type or ("tool.failed" if view == "errors" else "tool.started")
+        if event_type not in kinds:
+            raise StructuredQueryError("INVALID_EVENT_FILTER", "Use a matching tool event type for this view.")
+        clauses.append("e.source = 'metrickite'")
     for column, value in (("event_type", event_type), ("call_id", call_id), ("span_id", span_id)):
         if value is not None:
             clauses.append(f"e.{column} = ?")
@@ -212,7 +220,7 @@ def timeline(
         if value is not None:
             clauses.append(f"e.occurred_at {op} ?")
             values.append(utc(value))
-    scope = fingerprint([policy.owner, clauses, values])
+    scope = fingerprint([policy.owner, view, clauses, values])
     if cursor is not None:
         offset, _, check = cursor.partition(".")
         if not re.fullmatch(r"[0-9]{1,18}", offset) or check != fingerprint([scope, offset]):

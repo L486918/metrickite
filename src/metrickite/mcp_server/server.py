@@ -24,7 +24,7 @@ from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.frame_reader import read_frame
 from metrickite.runtime.session import SessionStore
 from metrickite.tracing.store import TraceStore
-from metrickite.tracing.policy import TracePolicy
+from metrickite.tracing.policy import TracePolicy, fingerprint
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog, load_catalog_from_yaml
 from metrickite.semantic.ossie_validator import (
@@ -164,7 +164,8 @@ def create_mcp_server(
     )
     mcp = FastMCP(resolved_name)
     trace_root = traces_dir or os.environ.get("METRICKITE_TRACES_DIR") or Path.cwd() / ".metrickite/traces"
-    tracing.register(mcp, TraceStore(trace_root, policy))
+    trace_store = TraceStore(trace_root, policy)
+    tracing.register(mcp, trace_store)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def inspect_datasource(
@@ -383,12 +384,20 @@ def create_mcp_server(
         explicit_paths: dict[str, list[str]] | None = None,
         session_id: str | None = None,
         limit: int = 1000,
+        trace_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Compile and execute a structured metric query over [start_date, end_date), saving a Parquet frame."""
-        engine: AnalysisEngine | None = state["engine"]
-        if engine is None:
-            return _no_model_error()
-        return policy.response(engine.query_metrics(
+        """Run a metric query over [start_date, end_date) and save a frame.
+
+        Optionally send trace_context with trace_id and optional parent_span_id,
+        host_tool_call_id, turn_id and correlation_id. Without it the call is standalone.
+        Check recording_status separately from the query's ok flag.
+        """
+        workspace = state
+        engine: AnalysisEngine | None = workspace["engine"]
+        workspace_id = policy.workspace_id or fingerprint([
+            workspace["model_path"], workspace["db_path"], str(workspace["sessions_dir"].resolve()),
+        ])
+        arguments = dict(
             metrics=metrics,
             dimensions=dimensions,
             start_date=start_date,
@@ -401,7 +410,14 @@ def create_mcp_server(
             explicit_paths=explicit_paths,
             session_id=session_id,
             limit=limit,
-        ))
+        )
+
+        def invoke() -> dict[str, Any]:
+            if engine is None:
+                return {**_no_model_error(), "failure_stage": "workspace"}
+            return engine.query_metrics(**arguments)
+
+        return trace_store.run_call("query_metrics", workspace_id, arguments, trace_context, invoke)
 
     @mcp.tool()
     def compare_periods(
