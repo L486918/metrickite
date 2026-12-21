@@ -74,6 +74,7 @@ class Call:
     context: TraceContext | None = None
     queries: QueryLog = field(default_factory=QueryLog)
     frames: FrameLog = field(default_factory=FrameLog)
+    export: bytes | None = None
 
     @property
     def trace_id(self) -> str | None:
@@ -107,6 +108,15 @@ class Call:
         status = "completed" if result["ok"] else "failed"
         self.queries.save(db, self, policy, result)
         references = self.frames.save(db, self, policy, result)
+        if self.export is not None:
+            from metrickite.tracing import artifacts
+            aid = uuid4().hex
+            artifacts.save(db, policy, self.trace_id, {
+                "artifact_id": aid, "name": "result.csv", "kind": "csv", "version": "1",
+                "frame_ref_id": references["frame_ref_id"],
+            }, self.call_id, self.export)
+            references["artifact_id"] = aid
+            self.event(db, "artifact.created", _now(), **references)
         ended_at = _now()
         summary = {k: result[k] for k in _SUMMARY_FIELDS if k in result}
         summary.update(references)
@@ -197,4 +207,5 @@ def link(db: sqlite3.Connection, event: dict[str, Any]) -> None:
         db.execute("""UPDATE spans SET trace_id=?,parent_span_id=coalesce(parent_span_id,
                       (SELECT root_span_id FROM traces WHERE trace_id=?)) WHERE call_id=?""", (tid, tid, cid))
         db.execute("UPDATE events SET trace_id=? WHERE call_id=?", (tid, cid))
+        db.execute("UPDATE artifacts SET trace_id=? WHERE call_id=?", (tid, cid))
         db.execute("UPDATE frame_refs SET generation_trace_id=? WHERE generation_call_id=?", (tid, cid))

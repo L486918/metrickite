@@ -59,7 +59,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         trace_id: str, status: str, turn_id: str | None = None, answer: str | None = None,
         answer_status: str = "proposed", answer_event_id: str | None = None,
         claims: list[dict[str, Any]] | None = None, evidence: list[dict[str, Any]] | None = None,
-        bindings: list[dict[str, Any]] | None = None,
+        bindings: list[dict[str, Any]] | None = None, artifacts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """End an analysis as completed, failed, cancelled, or interrupted. Only interrupted can resume.
 
@@ -72,7 +72,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
                                            expected=sorted(FINISH_STATES))
             return store.transition(TraceContext(trace_id, turn_id=turn_id), status, answer=answer,
                                     answer_status=answer_status, answer_event_id=answer_event_id,
-                                    claims=claims, evidence=evidence, bindings=bindings)
+                                    claims=claims, evidence=evidence, bindings=bindings, artifacts=artifacts)
         except SemanticEngineError as exc:
             return exc.to_dict()
 
@@ -87,6 +87,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         agent.intent or agent.assumption. For agent.decision send choice, rationale,
         basis (user_confirmation, model_definition, enterprise_policy, historical_analysis
         or agent_assumption), and confirmation_event_id for user_confirmation.
+        agent.artifact needs artifact_id, name, version, kind (csv/excel/html/chart), content_base64.
         agent.claim takes claims [{claim_id,claim_type,value,unit}], evidence
         [{claim_id,evidence_id,frame_ref_id,row_selector:{dimension:value},columns:[metric]}],
         bindings [{claim_id,binding_id,answer_event_id,location_type,location,display_value,raw_value,format_spec}].
@@ -132,9 +133,11 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         trace_id: str, view: str = "summary", event_type: str | None = None,
         start_time: str | None = None, end_time: str | None = None,
         call_id: str | None = None, span_id: str | None = None,
-        page_size: int = 100, cursor: str | None = None,
+        page_size: int = 100, cursor: str | None = None, artifact_id: str | None = None,
+        download: bool = False, offset: int = 0,
     ) -> dict[str, Any]:
-        """Read summary, timeline, decisions, calls, errors, queries, claims or lineage. Filter by [start_time, end_time),
+        """Read summary, timeline, decisions, calls, errors, queries, claims, artifacts or lineage.
+        For artifact bytes pass artifact_id and download=true, repeating with next_offset. Filter by [start_time, end_time),
         type, call or span. Calls default to tool.started, errors to tool.failed.
         Repeat filters with next_cursor. Order follows ingestion sequence.
         """
@@ -142,6 +145,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
             return store.inspect(
                 trace_id, view, event_type=event_type, start_time=start_time, end_time=end_time,
                 call_id=call_id, span_id=span_id, page_size=page_size, cursor=cursor,
+                artifact_id=artifact_id, download=download, offset=offset,
             )
         except SemanticEngineError as exc:
             return exc.to_dict()

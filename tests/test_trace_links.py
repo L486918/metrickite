@@ -11,7 +11,7 @@ from tests.test_trace_calls import QUERY
 from tests.test_trace_policy import call, server
 
 
-def event(key, kind, **payload):
+def event(key, kind, /, **payload):
     return dict(schema_version="1.0", event_id=key, occurred_at="2026-01-01T00:00:00Z",
                 event_type=kind, payload=payload)
 

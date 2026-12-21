@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import calls, frames, queries
+from metrickite.tracing import artifacts as files, calls, frames, queries
 from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
@@ -158,7 +158,7 @@ class TraceStore:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
                 if write:
-                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA)
+                    db.executescript(_SCHEMA + protocol.SCHEMA + calls.SCHEMA + queries.SCHEMA + frames.SCHEMA + conclusions.SCHEMA + files.SCHEMA)
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield db
@@ -224,7 +224,7 @@ class TraceStore:
     def transition(
         self, context: TraceContext, status: str, *, answer: str | None = None,
         answer_status: str = "proposed", answer_event_id: str | None = None,
-        claims=None, evidence=None, bindings=None,
+        claims=None, evidence=None, bindings=None, artifacts=None,
     ) -> dict[str, Any]:
         with self._transaction(write=True) as db:
             trace = _lookup(db, context.trace_id)
@@ -246,6 +246,13 @@ class TraceStore:
                 (context.trace_id, answer_event_id),
             ).fetchone():
                 raise StructuredQueryError("INVALID_ANSWER", "Answer version unavailable.")
+            for artifact in artifacts or []:
+                key = fingerprint([context.trace_id, "artifact", artifact])
+                prior = db.execute("SELECT occurred_at FROM events WHERE event_id=?", (key,)).fetchone()
+                protocol.record(db, self.policy, context.trace_id, [{
+                    "event_id": key, "event_type": "agent.artifact", "schema_version": "1.0",
+                    "occurred_at": prior[0] if prior else _now(), "payload": artifact,
+                }], None)
             if claims or evidence or bindings:
                 def with_version(rows):
                     return [({"answer_event_id": answer_event_id, **r} if answer_event_id else r)
@@ -316,6 +323,7 @@ class TraceStore:
                 result = {"ok": False, "code": "TOOL_EXECUTION_FAILED", "error_type": type(exc).__name__,
                           "message": "Tool execution failed.", "failure_stage": "execution"}
         result = dict(result)
+        call.export = result.pop("_csv", None)
         if not result["ok"]:
             result.setdefault("code", "TOOL_EXECUTION_FAILED")
             stage = "execution"
@@ -368,12 +376,16 @@ class TraceStore:
                                       claim_id=claim_id, **filters)
 
     def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
-        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage", "claims"}:
+        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage", "claims", "artifacts"}:
             raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls, errors, queries or lineage.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
             result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
-            if view == "claims":
+            artifact_id = filters.pop("artifact_id", None)
+            download, offset = filters.pop("download", False), filters.pop("offset", 0)
+            if view == "artifacts":
+                result.update(files.inspect(db, self.policy, trace_id, artifact_id, offset, download))
+            elif view == "claims":
                 result.update(conclusions.items(db, self.policy, trace_id))
             elif view == "lineage":
                 result.update(frames.inspect(db, self.policy, trace_id, **filters))

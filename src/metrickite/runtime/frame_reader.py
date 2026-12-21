@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+import csv
+import io
 import hashlib
 import json
 import operator
@@ -117,8 +119,8 @@ def read_frame(
     active_store_id = store.store_id
     if store_id is not None and store_id != active_store_id:
         raise StructuredQueryError("FRAME_STORE_MISMATCH", "The requested session store is not active.")
-    if delivery_mode not in {"preview", "page", "full"}:
-        raise StructuredQueryError("INVALID_DELIVERY_MODE", "Use preview, page or full.")
+    if delivery_mode not in {"preview", "page", "full", "export"}:
+        raise StructuredQueryError("INVALID_DELIVERY_MODE", "Use preview, page, full or export.")
     if page_size is not None and page_size < 1:
         raise StructuredQueryError("INVALID_PAGE_SIZE", "page_size must be positive.")
     if format not in {"raw", "display"} or (format == "raw" and amount_columns):
@@ -161,6 +163,21 @@ def read_frame(
         "max_page_rows": MAX_PAGE_ROWS, "max_response_bytes": MAX_RESPONSE_BYTES,
         **selection,
     }
+
+    if delivery_mode == "export":
+        from metrickite.tracing.artifacts import check
+        check(store.policy)
+        if cursor or page_size is not None:
+            raise StructuredQueryError("INVALID_EXPORT", "Export applies to the entire selection.")
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(fields)
+        for values in selected[fields].itertuples(index=False, name=None):
+            writer.writerow([_cell(v, f, amounts) for f, v in zip(fields, values)])
+        return {**result, "_csv": output.getvalue().encode(), "returned_row_count": len(selected),
+                "preview_limit": None, "selection_complete": True, "preview_truncated": False,
+                "result_complete": bool(meta.get("frame_complete") and len(selected) == len(saved)
+                                        and len(fields) == len(saved.columns)), "next_cursor": None}
 
     # Reserve the largest possible footer so a full page, including the
     # continuation cursor, fits the response budget even with multibyte text.

@@ -197,7 +197,7 @@ def test_legacy_metadata_and_bad_inputs(offline):
                 ({"filters": [{"field": "id", "op": "in", "value": 1}]}, "INVALID_FRAME_FILTER"),
                 ({"order_by": [{"field": "bad"}]}, "INVALID_FRAME_COLUMN"),
                 ({"page_size": 0}, "INVALID_PAGE_SIZE"),
-                ({"delivery_mode": "export"}, "INVALID_DELIVERY_MODE"),
+                ({"delivery_mode": "invalid"}, "INVALID_DELIVERY_MODE"),
                 ({"cursor": "3.fake"}, "INVALID_FRAME_CURSOR"),
                 ({"format": "unknown"}, "INVALID_FRAME_FORMAT"),
                 ({"session_id": "../"}, "INVALID_SESSION_ID"),

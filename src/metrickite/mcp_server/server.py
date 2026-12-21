@@ -511,7 +511,7 @@ def create_mcp_server(
 
         Pass frame_ref_id alone, or session_id and frame_id together.
         Pass the returned store_id to reject a workspace switch to another store.
-        Use preview (50 rows), page with page_size, or full. For next_cursor repeat
+        Use preview (50 rows), page with page_size, full, or export to a managed CSV (use trace_context). For next_cursor repeat
         the same selection and pass it as cursor. Filters use {field, op, value}
         (=, !=, in, <, <=, >, >=). Sort with {field, direction, nulls} before projection.
         Raw decimals are strings. Display formats selected amount_columns to two decimals.
