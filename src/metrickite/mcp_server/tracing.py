@@ -106,11 +106,19 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def list_traces(
-        view: str = "unlinked_calls", page_size: int = 100, cursor: str | None = None,
+        view: str = "traces", page_size: int = 100, cursor: str | None = None,
         start_time: str | None = None, end_time: str | None = None, call_id: str | None = None,
+        keyword: str | None = None, metric: str | None = None, host_name: str | None = None,
+        conversation_id: str | None = None, workspace_id: str | None = None, status: str | None = None,
+        capture_completeness: str | None = None, verification_status: str | None = None,
     ) -> dict[str, Any]:
-        """List standalone business calls with view=unlinked_calls before linking by call_id."""
+        """Search history newest first. Use view=unlinked_calls for standalone calls."""
         try:
+            if view == "traces":
+                return store.list_traces(page_size, cursor, keyword=keyword, metric=metric, host_name=host_name,
+                                         conversation_id=conversation_id, workspace_id=workspace_id, status=status,
+                                         capture_completeness=capture_completeness, start_time=start_time,
+                                         end_time=end_time, verification_status=verification_status)
             if view != "unlinked_calls":
                 raise StructuredQueryError("INVALID_TRACE_VIEW", "Use unlinked_calls.")
             return store.standalone(page_size=page_size, cursor=cursor, start_time=start_time,
@@ -140,7 +148,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         page_size: int = 100, cursor: str | None = None, artifact_id: str | None = None,
         download: bool = False, offset: int = 0,
     ) -> dict[str, Any]:
-        """Read summary, timeline, decisions, calls, errors, queries, claims, artifacts or lineage.
+        """Read summary, timeline, decisions, calls, errors, queries, claims, artifacts, coverage or lineage.
         For artifact bytes pass artifact_id and download=true, repeating with next_offset. Filter by [start_time, end_time),
         type, call or span. Calls default to tool.started, errors to tool.failed.
         Repeat filters with next_cursor. Order follows ingestion sequence.

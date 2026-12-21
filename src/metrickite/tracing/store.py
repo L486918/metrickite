@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError
-from metrickite.tracing import artifacts as files, calls, frames, queries, transforms
+from metrickite.tracing import artifacts as files, calls, frames, queries, transforms, history
 from metrickite.tracing import claims as conclusions
 from metrickite.tracing import events as protocol
 from metrickite.tracing.context import TraceContext, normalize_id
@@ -133,6 +133,7 @@ def _summary(db: sqlite3.Connection, trace: sqlite3.Row, policy: TracePolicy, *,
         missing_items=missing, unverified_claim_count=sum(
             c["verification_status"] == "unverified" for c in records["claims"]), **calls.counts(db, trace["trace_id"]),
     )
+    history.coverage(db, policy, result, records)
     return result
 
 
@@ -350,6 +351,14 @@ class TraceStore:
             response["recording_error"] = recording_error
         return response
 
+    def list_traces(self, page_size=100, cursor=None, **filters):
+        if not self.path.exists():
+            return {"ok": True, "traces": [], "next_cursor": None}
+        with self._transaction(write=False) as db:
+            return history.search(db, self.policy,
+                                  lambda tid: _summary(db, _lookup(db, tid), self.policy, include_ids=False),
+                                  page_size, cursor, **filters)
+
     def standalone(self, **filters: Any) -> dict[str, Any]:
         if not self.path.exists():
             return {"ok": True, "calls": [], "next_cursor": None}
@@ -377,14 +386,17 @@ class TraceStore:
                                       claim_id=claim_id, **filters)
 
     def inspect(self, trace_id: str, view: str = "summary", **filters: Any) -> dict[str, Any]:
-        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage", "claims", "artifacts"}:
+        if view not in {"summary", "timeline", "decisions", "calls", "errors", "queries", "lineage", "claims", "artifacts", "coverage"}:
             raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary, timeline, decisions, calls, errors, queries or lineage.")
         trace_id = normalize_id(trace_id)
         with self._transaction(write=False) as db:
             result = _summary(db, _lookup(db, trace_id), self.policy, include_ids=view == "summary")
             artifact_id = filters.pop("artifact_id", None)
             download, offset = filters.pop("download", False), filters.pop("offset", 0)
-            if view == "artifacts":
+            if view == "coverage":
+                history.coverage(db, self.policy, result, conclusions.items(db, self.policy, trace_id),
+                                 self.sessions, check_files=True)
+            elif view == "artifacts":
                 result.update(files.inspect(db, self.policy, trace_id, artifact_id, offset, download))
             elif view == "claims":
                 result.update(conclusions.items(db, self.policy, trace_id))
