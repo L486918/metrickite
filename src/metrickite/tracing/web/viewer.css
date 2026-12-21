@@ -37,3 +37,8 @@ th{position:sticky;top:0;background:#e9f2f1}
 #error,.warn{color:#9d4316}
 .good{color:var(--green)}
 @media(max-width:740px){.layout{display:block}aside{min-height:0;padding:16px}#history{max-height:200px;overflow:auto}main{padding:20px 16px}header{padding:12px 16px}}
+.amount{font-weight:650;font-variant-numeric:tabular-nums;padding:1px 6px;margin:3px;color:#05675c;border-color:#a7d8cb;background:#edf9f4;overflow-wrap:anywhere}
+.amount[aria-current=true]{background:#086d63;color:white}
+.evidence{border-left:3px solid #68b9a8;padding-left:16px}
+.evidence h2{margin-top:28px}
+.evidence td{font-weight:600}

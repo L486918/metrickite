@@ -23,6 +23,8 @@ def dispatch(store, route, params):
         return store.list_traces(page_size=15, **params)
     if route == "inspect":
         return store.inspect(**params)
+    if route == "value":
+        return store.trace_value(trace_id=params["trace_id"], binding_id=params["binding_id"])
     if route == "frame":
         ref = params["frame_ref_id"]
         origin = store.resolve_frame(ref)
