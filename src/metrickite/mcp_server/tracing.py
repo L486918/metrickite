@@ -76,6 +76,7 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         agent.intent or agent.assumption. For agent.decision send choice, rationale,
         basis (user_confirmation, model_definition, enterprise_policy, historical_analysis
         or agent_assumption), and confirmation_event_id for user_confirmation.
+        Use trace.call_linked with payload call_id and optional host_tool_call_id.
         Optional event_refs refer to earlier events. For corrections use a new event_id
         and top-level correction_of. The source is always agent.
         """
@@ -84,6 +85,20 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
         except SemanticEngineError as exc:
             return {**exc.to_dict(), "committed": False, "batch_id": batch_id, "written": [], "existing": [],
                     "rejected": [{"code": exc.code, **exc.details}]}
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def list_traces(
+        view: str = "unlinked_calls", page_size: int = 100, cursor: str | None = None,
+        start_time: str | None = None, end_time: str | None = None, call_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List standalone business calls with view=unlinked_calls before linking by call_id."""
+        try:
+            if view != "unlinked_calls":
+                raise StructuredQueryError("INVALID_TRACE_VIEW", "Use unlinked_calls.")
+            return store.standalone(page_size=page_size, cursor=cursor, start_time=start_time,
+                                    end_time=end_time, call_id=call_id)
+        except SemanticEngineError as exc:
+            return exc.to_dict()
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def inspect_trace(

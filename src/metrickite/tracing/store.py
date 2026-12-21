@@ -281,6 +281,12 @@ class TraceStore:
             response["recording_error"] = recording_error
         return response
 
+    def standalone(self, **filters: Any) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"ok": True, "calls": [], "next_cursor": None}
+        with self._transaction(write=False) as db:
+            return {"ok": True, **calls.inspect(db, self.policy, None, "calls", **filters)}
+
     def resolve_frame(self, frame_ref_id: str) -> sqlite3.Row:
         with self._transaction(write=False) as db:
             return frames.resolve(db, frame_ref_id)

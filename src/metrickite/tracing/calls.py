@@ -154,7 +154,7 @@ def counts(db: sqlite3.Connection, trace_id: str) -> dict[str, Any]:
 
 
 def inspect(
-    db: sqlite3.Connection, policy: TracePolicy, trace_id: str, view: str, **filters: Any,
+    db: sqlite3.Connection, policy: TracePolicy, trace_id: str | None, view: str, **filters: Any,
 ) -> dict[str, Any]:
     # Page by the unique start (or terminal) event, so call and timeline filters agree.
     page = timeline(db, policy, trace_id, view, **filters)
@@ -164,7 +164,7 @@ def inspect(
         placeholders = ",".join("?" for _ in ids)
         for row in db.execute(
             f"""SELECT c.*,s.parent_span_id FROM calls c JOIN spans s ON s.span_id=c.root_span_id
-                WHERE c.trace_id=? AND c.call_id IN ({placeholders})""", (trace_id, *ids),
+                WHERE c.trace_id IS ? AND c.call_id IN ({placeholders})""", (trace_id, *ids),
         ):
             item = dict(row)
             item["arguments"] = policy.call_arguments(item["tool_name"], json.loads(item["arguments"]))
@@ -175,3 +175,26 @@ def inspect(
                 item["response_summary"] = policy.call_summary(item["response_summary"])
             items[item["call_id"]] = item
     return {view: [items[key] for key in ids], "next_cursor": page["next_cursor"]}
+
+
+def link(db: sqlite3.Connection, event: dict[str, Any]) -> None:
+    """Attach existing facts under the batch write lock. Never synthesize a second execution."""
+    payload = event["payload"]
+    tid, cid, host = event["trace_id"], payload["call_id"], payload.get("host_tool_call_id")
+    row = db.execute("SELECT * FROM calls WHERE call_id=?", (cid,)).fetchone()
+    if row is None:
+        raise StructuredQueryError("CALL_NOT_FOUND", "Call unavailable.")
+    if row["status"] == "running":
+        raise StructuredQueryError("CALL_IN_PROGRESS", "Retry after the call has finished.")
+    if (event.get("call_id", cid) != cid or row["trace_id"] not in (None, tid)
+            or (host and row["host_tool_call_id"] not in (None, host))):
+        raise StructuredQueryError("CALL_LINK_CONFLICT", "Call or host mapping already assigned.")
+    event["call_id"] = cid
+    event.setdefault("span_id", row["root_span_id"])
+    db.execute("UPDATE calls SET trace_id=?,host_tool_call_id=coalesce(host_tool_call_id,?) WHERE call_id=?",
+               (tid, host, cid))
+    if row["trace_id"] is None:
+        db.execute("""UPDATE spans SET trace_id=?,parent_span_id=coalesce(parent_span_id,
+                      (SELECT root_span_id FROM traces WHERE trace_id=?)) WHERE call_id=?""", (tid, tid, cid))
+        db.execute("UPDATE events SET trace_id=? WHERE call_id=?", (tid, cid))
+        db.execute("UPDATE frame_refs SET generation_trace_id=? WHERE generation_call_id=?", (tid, cid))

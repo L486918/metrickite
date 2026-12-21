@@ -65,6 +65,10 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
         if not _text(data.get(field)):
             raise _invalid(f"Provide a nonempty {field}.")
         allowed = {field}
+    elif kind == "trace.call_linked":
+        allowed = {"call_id", "host_tool_call_id"}
+        if not _text(data.get("call_id")):
+            raise _invalid("Provide call_id.")
     elif kind == "agent.decision":
         allowed = {"choice", "rationale", "basis", "confirmation_event_id", "reference"}
         if not all(_text(data.get(key)) for key in ("choice", "rationale", "basis")) or data["basis"] not in _BASIS:
@@ -114,6 +118,8 @@ def _normalize(trace_id: str, raw: dict[str, Any]) -> dict[str, Any]:
     for key in ("span_id", "call_id", "correction_of"):
         if key in raw and not _text(raw[key]):
             raise _invalid(f"Invalid {key}.")
+    if raw["event_type"] == "trace.call_linked" and "call_id" in raw and isinstance(raw.get("payload"), dict):
+        raw = {**raw, "payload": {"call_id": raw["call_id"], **raw["payload"]}}
     return {
         **raw, "trace_id": trace_id, "source": "agent", "occurred_at": utc(raw.get("occurred_at")),
         "payload": _payload(raw["event_type"], raw.get("payload")),
@@ -170,8 +176,11 @@ def record(
                     raise StructuredQueryError("EVENT_CONFLICT", "Event ID already has different content.")
                 existing.append(key)
                 continue
-            _check_links(db, event)
             kind = event["event_type"]
+            if kind == "trace.call_linked":
+                from metrickite.tracing.calls import link
+                link(db, event)
+            _check_links(db, event)
             payload = protected(policy, kind, event["payload"])
             db.execute(
                 """INSERT INTO events
@@ -199,14 +208,14 @@ def record(
 
 
 def timeline(
-    db: sqlite3.Connection, policy: TracePolicy, trace_id: str, view: str, *,
+    db: sqlite3.Connection, policy: TracePolicy, trace_id: str | None, view: str, *,
     event_type: str | None = None, start_time: str | None = None, end_time: str | None = None,
     call_id: str | None = None, span_id: str | None = None, page_size: int = 100,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     if not 1 <= page_size <= 500:
         raise StructuredQueryError("INVALID_PAGE_SIZE", "page_size must be between 1 and 500.")
-    clauses = ["e.trace_id = ?"]
+    clauses = ["e.trace_id IS ?"]
     values: list[Any] = [trace_id]
     if view == "decisions":
         clauses.append("e.event_type = 'agent.decision'")
