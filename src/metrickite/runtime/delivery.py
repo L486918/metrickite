@@ -111,7 +111,7 @@ def frame_payload(
         "preview_limit": max_rows,
         "truncated": truncated,
         "preview_truncated": truncated,
-        "query_limit": meta.get("query_limit", meta.get("query", {}).get("limit")),
+        "query_limit": meta["query_limit"] if "query_limit" in meta else (meta.get("query") or {}).get("limit"),
         "limit_probe_sql": meta.get("limit_probe_sql"),
         "limit_truncated": meta.get("limit_truncated"),
         "frame_complete": meta.get("frame_complete"),

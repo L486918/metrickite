@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 
 from metrickite.errors import ExecutionError
 from metrickite.runtime.executor import to_json_scalar
+from metrickite.tracing.policy import MASK, TracePolicy
 
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -35,8 +36,10 @@ class SessionStore:
 
     def __init__(
         self, base_dir: Path | str = Path(".metrickite/sessions"), *, create: bool = True,
+        policy: TracePolicy | None = None,
     ) -> None:
-        self.base_dir = Path(base_dir)
+        self.policy = policy or TracePolicy()
+        self.base_dir = self.policy.directory(Path(base_dir))
         if create:
             self.base_dir.mkdir(parents=True, exist_ok=True)
 
@@ -57,7 +60,10 @@ class SessionStore:
 
     def _session_dir(self, session_id: str) -> Path:
         self._validate_id(session_id, "session")
-        return self.base_dir / session_id
+        path = self.base_dir / session_id
+        if path.is_symlink():
+            raise ExecutionError("FRAME_NOT_FOUND", "Frame unavailable in this session store.")
+        return path
 
     def create_session(self, session_id: str | None = None) -> str:
         if session_id is None:
@@ -106,8 +112,12 @@ class SessionStore:
         parquet_path = s_dir / f"{frame_id}.parquet"
         meta_path = s_dir / f"{frame_id}.meta.json"
 
-        table = pa.Table.from_pandas(df, preserve_index=False)
-        pq.write_table(table, parquet_path)
+        if parquet_path.is_symlink() or meta_path.is_symlink():
+            raise ExecutionError("FRAME_NOT_FOUND", "Frame unavailable in this session store.")
+        if self.policy.results in {"raw", "redacted"}:
+            stored = df if self.policy.results == "raw" else pd.DataFrame(MASK, index=df.index, columns=df.columns)
+            table = pa.Table.from_pandas(stored, preserve_index=False)
+            pq.write_table(table, parquet_path)
 
         meta: dict[str, Any] = {
             "frame_id": frame_id,
@@ -129,6 +139,7 @@ class SessionStore:
             "parquet_path": str(parquet_path),
             "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        meta = self.policy.frame_metadata(meta)
         meta_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -165,6 +176,9 @@ class SessionStore:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if not isinstance(meta, dict):
             raise ExecutionError("FRAME_METADATA_MISMATCH", "Invalid stored frame metadata.")
+        if self.policy.results in {"summary", "none"}:
+            raise ExecutionError("FRAME_UNAVAILABLE", "Saved rows unavailable under this policy.")
+        meta = self.policy.frame_metadata(meta)
         with parquet_path.open("rb") as stream:
             if include_content_hash:
                 meta["content_hash"] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
@@ -179,6 +193,8 @@ class SessionStore:
                 message="Stored frame does not match its session metadata.",
                 repair_hint="Restore the matching Parquet and metadata files or rerun the query.",
             )
+        if self.policy.results == "redacted":
+            df = pd.DataFrame(MASK, index=df.index, columns=df.columns)
         # Keep legacy callers' numeric DataFrames for ordinary decimals. Delivery
         # always reads the native values, including trailing fractional zeros.
         if not preserve_decimal:
@@ -203,6 +219,7 @@ class SessionStore:
 
         frames: list[dict[str, Any]] = []
         for meta_path in sorted(s_dir.glob("f_*.meta.json")):
-            frames.append(json.loads(meta_path.read_text(encoding="utf-8")))
+            if not meta_path.is_symlink():
+                frames.append(self.policy.frame_metadata(json.loads(meta_path.read_text(encoding="utf-8"))))
         frames.sort(key=lambda item: item["frame_id"])
         return frames

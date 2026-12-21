@@ -24,6 +24,7 @@ from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.frame_reader import read_frame
 from metrickite.runtime.session import SessionStore
 from metrickite.tracing.store import TraceStore
+from metrickite.tracing.policy import TracePolicy
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog, load_catalog_from_yaml
 from metrickite.semantic.ossie_validator import (
@@ -81,11 +82,14 @@ def create_mcp_server(
     sessions_dir: str | Path | None = None,
     server_name: str | None = None,
     traces_dir: str | Path | None = None,
+    trace_policy: TracePolicy | None = None,
 ) -> FastMCP:
     """Create and configure the MetricKite FastMCP server (supports zero-model Standby Mode)."""
     explicit_model_raw = model_path if model_path is not None else os.environ.get("METRICKITE_MODEL_PATH")
     explicit_db_raw = db_path if db_path is not None else os.environ.get("METRICKITE_DB_PATH")
     resolved_sessions = _resolve_sessions_dir(sessions_dir)
+    policy = trace_policy or TracePolicy.from_env()
+    denied = {"ok": False, "code": "ACCESS_DENIED", "message": "Resource unavailable."}
 
     state: dict[str, Any] = {
         "engine": None,
@@ -120,7 +124,7 @@ def create_mcp_server(
             target_db.is_dir() or target_db.suffix.lower() in _SUPPORTED_FILE_SUFFIXES
         )
         executor = DuckDBExecutor(None if files else target_db)
-        store = SessionStore(target_sessions)
+        store = SessionStore(target_sessions, policy=policy)
         # Publish a single workspace snapshot even if another tool is mid-call.
         state = {
             "catalog": loaded_catalog,
@@ -160,7 +164,7 @@ def create_mcp_server(
     )
     mcp = FastMCP(resolved_name)
     trace_root = traces_dir or os.environ.get("METRICKITE_TRACES_DIR") or Path.cwd() / ".metrickite/traces"
-    tracing.register(mcp, TraceStore(trace_root))
+    tracing.register(mcp, TraceStore(trace_root, policy))
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def inspect_datasource(
@@ -171,6 +175,8 @@ def create_mcp_server(
         Pass a local DuckDB, Parquet, CSV or JSON path or a directory of data files.
         Follow next_offset for more tables (limit 1-100). Use tables[].name with describe_table.
         """
+        if policy.restricted and (data_path != state["db_path"] or policy.results != "raw"):
+            return denied
         return inspection.inspect_datasource(
             data_path, offset, limit, catalog=state["catalog"], db_path=state["db_path"]
         )
@@ -184,10 +190,15 @@ def create_mcp_server(
         Use the logical name from inspect_datasource or an exact DuckDB schema.table.
         Follow next_offset for more columns (limit 1-100). No model is required.
         """
+        if policy.restricted and (data_path != state["db_path"] or policy.results != "raw"):
+            return denied
         return inspection.describe_table(data_path, table, offset, limit)
 
-    for tool in discovery.TOOLS:
-        mcp.tool(annotations={"readOnlyHint": True})(tool)
+    # Discovery tools accept arbitrary filesystem/SQL paths. Only expose them
+    # to the original trusted local client, never across a scoped boundary.
+    if not policy.restricted:
+        for tool in discovery.TOOLS:
+            mcp.tool(annotations={"readOnlyHint": True})(tool)
 
     @mcp.tool()
     def load_workspace(
@@ -199,6 +210,11 @@ def create_mcp_server(
         """Hot-load an Ossie model. For audits use strict_ossie=true and db_path set to
         the DuckDB snapshot, local data file or data directory. :memory: has no audit inventory.
         """
+        if policy.restricted and (
+            model_path != state["model_path"] or db_path not in (None, state["db_path"])
+            or sessions_dir not in (None, str(resolved_sessions))
+        ):
+            return denied
         target_db: Path | str
         if db_path is not None and db_path.strip():
             target_db = ":memory:" if db_path.strip() == ":memory:" else Path(db_path)
@@ -241,9 +257,13 @@ def create_mcp_server(
         workspace = state
         if workspace["catalog"] is None:
             return {**_no_model_error(), "status": "not_checked"}
+        if baseline is not None and any(
+            mode != "raw" for mode in (policy.arguments, policy.sql, policy.results, policy.artifacts)
+        ):
+            return denied
         return acceptance.run(
             workspace["catalog"], scope, baseline, db=workspace["db_path"],
-            sessions_dir=workspace["sessions_dir"], strict_error=workspace["strict_error"],
+            sessions_dir=policy.directory(workspace["sessions_dir"]), strict_error=workspace["strict_error"],
             numeric_only=numeric_only,
         )
 
@@ -335,7 +355,7 @@ def create_mcp_server(
         engine: AnalysisEngine | None = state["engine"]
         if engine is None:
             return _no_model_error()
-        return engine.explain_query(
+        return policy.response(engine.explain_query(
             metrics=metrics,
             dimensions=dimensions,
             start_date=start_date,
@@ -347,7 +367,7 @@ def create_mcp_server(
             order_by=order_by,
             explicit_paths=explicit_paths,
             limit=limit,
-        )
+        ))
 
     @mcp.tool()
     def query_metrics(
@@ -368,7 +388,7 @@ def create_mcp_server(
         engine: AnalysisEngine | None = state["engine"]
         if engine is None:
             return _no_model_error()
-        return engine.query_metrics(
+        return policy.response(engine.query_metrics(
             metrics=metrics,
             dimensions=dimensions,
             start_date=start_date,
@@ -381,7 +401,7 @@ def create_mcp_server(
             explicit_paths=explicit_paths,
             session_id=session_id,
             limit=limit,
-        )
+        ))
 
     @mcp.tool()
     def compare_periods(
@@ -400,7 +420,7 @@ def create_mcp_server(
         engine: AnalysisEngine | None = state["engine"]
         if engine is None:
             return _no_model_error()
-        return engine.compare_periods(
+        return policy.response(engine.compare_periods(
             metrics=metrics,
             dimensions=dimensions,
             current_start=current_start,
@@ -411,7 +431,7 @@ def create_mcp_server(
             filters=filters,
             explicit_paths=explicit_paths,
             session_id=session_id,
-        )
+        ))
 
     @mcp.tool()
     def breakdown_contribution(
@@ -430,7 +450,7 @@ def create_mcp_server(
         engine: AnalysisEngine | None = state["engine"]
         if engine is None:
             return _no_model_error()
-        return engine.breakdown_contribution(
+        return policy.response(engine.breakdown_contribution(
             metric=metric,
             current_start=current_start,
             current_end=current_end,
@@ -441,7 +461,7 @@ def create_mcp_server(
             filters=filters,
             explicit_paths=explicit_paths,
             session_id=session_id,
-        )
+        ))
 
     @mcp.tool()
     def inspect_session(
@@ -451,7 +471,7 @@ def create_mcp_server(
         engine: AnalysisEngine | None = state["engine"]
         if engine is None:
             return _no_model_error()
-        return engine.inspect_session(session_id=session_id, frame_id=frame_id)
+        return policy.response(engine.inspect_session(session_id=session_id, frame_id=frame_id))
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_frame(
@@ -477,12 +497,15 @@ def create_mcp_server(
         selection_complete covers the requested rows, result_complete the original query.
         """
         try:
-            return read_frame(
-                SessionStore(state["sessions_dir"], create=False), session_id, frame_id,
+            result = read_frame(
+                SessionStore(state["sessions_dir"], create=False, policy=policy), session_id, frame_id,
                 columns=columns, filters=filters, order_by=order_by, cursor=cursor,
                 page_size=page_size, delivery_mode=delivery_mode, format=format,
                 amount_columns=amount_columns, store_id=store_id,
             )
+            if policy.arguments != "raw":
+                result["filters"] = policy.protect("arguments", filters)
+            return result
         except SemanticEngineError as exc:
             return exc.to_dict()
         except (OSError, ValueError, TypeError, OverflowError):
@@ -577,7 +600,7 @@ def create_mcp_server(
             }
         payload["loaded"] = engine is not None
         payload["datasource_tools"] = [
-            "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS),
+            "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS if not policy.restricted),
         ]
         payload["audit_tools"] = ["audit_model", "reconcile_metric"]
         payload["trace_tools"] = ["start_trace", "finish_trace", "inspect_trace", "get_frame"]

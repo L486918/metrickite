@@ -154,7 +154,7 @@ def read_frame(
         "ok": True, "store_id": active_store_id, "session_id": session_id, "frame_id": frame_id,
         "catalog_version": meta.get("catalog_version"), "content_hash": meta["content_hash"],
         "row_count": len(saved), "matched_row_count": len(selected),
-        "query_limit": meta.get("query_limit", (meta.get("query") or {}).get("limit")),
+        "query_limit": meta["query_limit"] if "query_limit" in meta else (meta.get("query") or {}).get("limit"),
         "limit_truncated": meta.get("limit_truncated"), "frame_complete": meta.get("frame_complete"),
         "delivery_mode": delivery_mode, "offset": offset, "preview_limit": requested,
         "max_page_rows": MAX_PAGE_ROWS, "max_response_bytes": MAX_RESPONSE_BYTES,
