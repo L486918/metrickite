@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -32,9 +33,17 @@ def _json_sanitize(obj: Any) -> Any:
 class SessionStore:
     """Persist and cold-restore analysis frames as Parquet + metadata JSON."""
 
-    def __init__(self, base_dir: Path | str = Path(".metrickite/sessions")) -> None:
+    def __init__(
+        self, base_dir: Path | str = Path(".metrickite/sessions"), *, create: bool = True,
+    ) -> None:
         self.base_dir = Path(base_dir)
-        self.base_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def store_id(self) -> str:
+        """Stable across restarts without exposing the configured filesystem path."""
+        return hashlib.sha256(str(self.base_dir.resolve()).encode()).hexdigest()
 
     def _validate_id(self, value: str, kind: str) -> str:
         if not _SAFE_ID_RE.fullmatch(value):
@@ -126,7 +135,8 @@ class SessionStore:
         return meta
 
     def load_frame(
-        self, session_id: str, frame_id: str, *, preserve_decimal: bool = False
+        self, session_id: str, frame_id: str, *, preserve_decimal: bool = False,
+        include_content_hash: bool = False,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
         s_dir = self._session_dir(session_id)
         if not s_dir.is_dir():
@@ -140,6 +150,8 @@ class SessionStore:
         self._validate_id(frame_id, "frame")
         parquet_path = s_dir / f"{frame_id}.parquet"
         meta_path = s_dir / f"{frame_id}.meta.json"
+        if any(path.is_symlink() for path in (s_dir, parquet_path, meta_path)):
+            raise ExecutionError("FRAME_NOT_FOUND", "Frame unavailable in this session store.")
         if not parquet_path.is_file() or not meta_path.is_file():
             existing = [m["frame_id"] for m in self.list_frames(session_id)]
             raise ExecutionError(
@@ -151,7 +163,13 @@ class SessionStore:
             )
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        df = pq.read_table(parquet_path).to_pandas(integer_object_nulls=True)
+        if not isinstance(meta, dict):
+            raise ExecutionError("FRAME_METADATA_MISMATCH", "Invalid stored frame metadata.")
+        with parquet_path.open("rb") as stream:
+            if include_content_hash:
+                meta["content_hash"] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+                stream.seek(0)
+            df = pq.read_table(stream).to_pandas(integer_object_nulls=True)
         if (
             meta.get("session_id") != session_id or meta.get("frame_id") != frame_id
             or meta.get("row_count") != len(df) or meta.get("columns") != list(df.columns)

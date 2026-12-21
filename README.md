@@ -86,6 +86,31 @@ metrickite mcp-config --model /path/to/model.yaml --db :memory:
 3. 调用 `finish_trace(trace_id=tid, status="completed")` 结束任务。另有 `failed`、`cancelled` 和 `interrupted` 三种状态。其中只有 `interrupted` 允许恢复。
 4. 在同一追溯库调用 `inspect_trace(trace_id=tid)` 获取摘要，或传入 `view="timeline"` 查看事件。未采集最终回答时，已完成任务的 `capture_completeness` 仍为 `partial`。
 
+## 通过 MCP 读取已保存的结果
+
+`get_frame` 从当前 `--sessions-dir` 或 `METRICKITE_SESSIONS_DIR` 读取 Parquet。即使原模型和数据库离线，也能用 `session_id` 和 `frame_id` 读取。切换工作空间后可传回上次返回的 `store_id`，目录不一致时工具会拒绝读取。
+
+- 默认预览 50 行。传入 `delivery_mode="full"` 请求整帧，或用 `delivery_mode="page", page_size=100` 分页。每次最多 1,000 行，结果的紧凑 JSON 上限为 1 MiB。若单行超出预算，请减少投影列。
+- 有 `next_cursor` 时将它传给下一次请求的 `cursor`，保持筛选、排序、投影和格式不变。文件或条件变化会使旧游标失效。排序键完全相同的行按原始存储顺序返回。
+- `format="raw"` 用字符串保留 Decimal 精度和末尾零。`format="display"` 默认将浮点和 Decimal 列按千分位、两位小数展示，也可用 `amount_columns` 指定金额列。筛选和排序均使用原值。
+
+以下请求按销售额原值降序读取历史结果。筛选条件采用与 `query_metrics` 相同的 `field`、`op`、`value` 结构，多条条件须同时满足。
+
+```json
+{
+  "session_id": "analysis",
+  "frame_id": "f_001",
+  "delivery_mode": "full",
+  "columns": ["dim_store.city", "gross_sales"],
+  "filters": [{"field": "gross_sales", "op": ">", "value": 0}],
+  "order_by": [{"field": "gross_sales", "direction": "desc", "nulls": "last"}],
+  "format": "display",
+  "amount_columns": ["gross_sales"]
+}
+```
+
+`row_count`、`matched_row_count` 和 `returned_row_count` 分别表示保存行数、匹配行数和本次返回行数。`selection_complete` 表示本次是否包含全部匹配行。`result_complete` 只有在本次返回全部已保存行列且原查询完整时才为真。原查询被截断时，即使读完所有分页，`frame_complete` 仍为假。历史记录缺少完整性证据时保留 `null`。
+
 ## 常用 CLI 命令速查
 
 ```bash

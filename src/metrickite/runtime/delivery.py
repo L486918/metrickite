@@ -33,7 +33,7 @@ def parse_order_by(raw_order: list[dict[str, Any]] | None) -> list[OrderClause]:
     return parsed
 
 
-def _format_amount(value: Any, column: str) -> str | None:
+def format_amount(value: Any, column: str) -> str | None:
     if pd.isna(value):
         return None
     if isinstance(value, bool) or not isinstance(value, (Real, Decimal)):
@@ -44,6 +44,29 @@ def _format_amount(value: Any, column: str) -> str | None:
         )
     amount = value if isinstance(value, Decimal) else Decimal(str(value))
     return format(amount, ",.2f") if amount.is_finite() else None
+
+
+def validate_frame_columns(df: pd.DataFrame, fields: list[str]) -> None:
+    for field in fields:
+        if field not in df.columns:
+            raise StructuredQueryError(
+                code="INVALID_FRAME_COLUMN",
+                message=f"Column '{field}' was not saved in this frame.",
+                received=field,
+                expected=list(df.columns),
+                repair_hint="Use the exact metric or qualified dimension from columns.",
+            )
+
+
+def sort_frame(df: pd.DataFrame, order: list[OrderClause]) -> pd.DataFrame:
+    validate_frame_columns(df, [clause.field for clause in order])
+    # Stable passes allow different null placement per key. Full ties keep
+    # their original order in the frame, including explicit SQL tie-breakers.
+    for clause in reversed(order):
+        df = df.sort_values(
+            clause.field, ascending=clause.direction == "asc", na_position=clause.nulls, kind="stable"
+        )
+    return df
 
 
 def frame_payload(
@@ -57,27 +80,12 @@ def frame_payload(
     """Sort the original values, then format only the delivered rows."""
     order = parse_order_by(order_by)
     amounts = amount_columns or []
-    for field in [clause.field for clause in order] + amounts:
-        if field not in df.columns:
-            raise StructuredQueryError(
-                code="INVALID_FRAME_COLUMN",
-                message=f"Column '{field}' was not saved in this frame.",
-                received=field,
-                expected=list(df.columns),
-                repair_hint="Use the exact metric or qualified dimension from columns.",
-            )
-
-    # Stable passes allow different null placement per key. Full ties keep
-    # their original order in the frame, including explicit SQL tie-breakers.
-    for clause in reversed(order):
-        df = df.sort_values(
-            clause.field, ascending=clause.direction == "asc", na_position=clause.nulls, kind="stable"
-        )
-
+    validate_frame_columns(df, amounts)
+    df = sort_frame(df, order)
     rows = df_to_json_records(df, max_rows=max_rows)
     for column in amounts:
         for row, value in zip(rows, df[column]):
-            row[column] = _format_amount(value, column)
+            row[column] = format_amount(value, column)
 
     truncated = len(rows) < len(df)
     source = meta.get("execution_source", "unknown")

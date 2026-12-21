@@ -21,6 +21,7 @@ from metrickite.runtime.engine import (
     METRICKITE_VISION,
 )
 from metrickite.runtime.executor import DuckDBExecutor
+from metrickite.runtime.frame_reader import read_frame
 from metrickite.runtime.session import SessionStore
 from metrickite.tracing.store import TraceStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
@@ -452,6 +453,44 @@ def create_mcp_server(
             return _no_model_error()
         return engine.inspect_session(session_id=session_id, frame_id=frame_id)
 
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def get_frame(
+        session_id: str,
+        frame_id: str,
+        columns: list[str] | None = None,
+        filters: list[dict[str, Any]] | None = None,
+        order_by: list[dict[str, Any]] | None = None,
+        cursor: str | None = None,
+        page_size: int | None = None,
+        delivery_mode: str = "preview",
+        format: str = "raw",
+        amount_columns: list[str] | None = None,
+        store_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a saved Parquet frame in the current session store, even in standby.
+
+        Pass the returned store_id to reject a workspace switch to another store.
+        Use preview (50 rows), page with page_size, or full. For next_cursor repeat
+        the same selection and pass it as cursor. Filters use {field, op, value}
+        (=, !=, in, <, <=, >, >=). Sort with {field, direction, nulls} before projection.
+        Raw decimals are strings. Display formats selected amount_columns to two decimals.
+        selection_complete covers the requested rows, result_complete the original query.
+        """
+        try:
+            return read_frame(
+                SessionStore(state["sessions_dir"], create=False), session_id, frame_id,
+                columns=columns, filters=filters, order_by=order_by, cursor=cursor,
+                page_size=page_size, delivery_mode=delivery_mode, format=format,
+                amount_columns=amount_columns, store_id=store_id,
+            )
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+        except (OSError, ValueError, TypeError, OverflowError):
+            return {
+                "ok": False, "code": "FRAME_READ_FAILED",
+                "message": "Could not read the saved frame and its metadata.",
+            }
+
     @mcp.prompt()
     def metrickite_analyst_sop(question: str | None = None) -> str:
         """Built-in MetricKite (溯鸢) standard operating procedure for AI analyst agents."""
@@ -541,7 +580,7 @@ def create_mcp_server(
             "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS),
         ]
         payload["audit_tools"] = ["audit_model", "reconcile_metric"]
-        payload["trace_tools"] = ["start_trace", "finish_trace", "inspect_trace"]
+        payload["trace_tools"] = ["start_trace", "finish_trace", "inspect_trace", "get_frame"]
         payload["audit_limits"] = acceptance.LIMITS
         return json.dumps(payload, ensure_ascii=False, indent=2)
 

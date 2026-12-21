@@ -50,6 +50,7 @@ def test_mcp_closed_loop_investigation(
                 "start_trace",
                 "finish_trace",
                 "inspect_trace",
+                "get_frame",
             }
 
             # 1b. Verify built-in SOP prompt and catalog/capabilities resources
