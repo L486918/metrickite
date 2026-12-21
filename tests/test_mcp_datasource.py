@@ -98,7 +98,9 @@ def test_standby_tools_and_single_table_evidence(standby: Client, tmp_path: Path
                 "private-state", "secret-a", "unrelated_column", "archive.events",
             ):
                 assert hidden not in wire
-            assert (await client.call_tool("describe_table", {**args, "table": "main.events"})).data == detail
+            again = (await client.call_tool("describe_table", {**args, "table": "main.events"})).data
+            assert again["call_id"] != detail["call_id"] and again["span_id"] != detail["span_id"]
+            assert again == {**detail, "call_id": again["call_id"], "span_id": again["span_id"]}
             error = (await client.call_tool("describe_table", {**args, "table": "broken"})).data
             assert not error["ok"] and error["code"] == "DATASOURCE_READ_FAILED"
             assert "obsolete" not in json.dumps(error)

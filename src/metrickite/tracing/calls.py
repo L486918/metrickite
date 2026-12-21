@@ -39,7 +39,10 @@ CREATE INDEX IF NOT EXISTS calls_trace_status ON calls(trace_id, status);
 
 # Deliberately exclude raw messages, rows, SQL, engine diagnostics and file paths.
 _SUMMARY_FIELDS = ("ok", "code", "session_id", "frame_id", "row_count", "returned_row_count",
-                   "result_complete", "limit_truncated", "catalog_version")
+                   "result_complete", "limit_truncated", "catalog_version", "model_name", "count",
+                   "table_count", "metric_count", "dataset_count", "candidate_relationship_count",
+                   "accepted", "passed", "status", "data_version", "verification_status",
+                   "metric_candidate_count", "pending_metric_count")
 
 
 def _now() -> str:
@@ -95,34 +98,51 @@ class Call:
         )
         self._event(db, "tool.started", self.started_at, arguments=arguments)
 
-    def finish(self, db: sqlite3.Connection, result: dict[str, Any]) -> None:
+    def finish(self, db: sqlite3.Connection, result: dict[str, Any], policy: TracePolicy) -> None:
         ended_at = _now()
         duration = round((monotonic() - self.start_clock) * 1000, 3)
         status = "completed" if result["ok"] else "failed"
         summary = {k: result[k] for k in _SUMMARY_FIELDS if k in result}
+        if result["ok"] and self.tool_name == "load_workspace":
+            self._event(db, "workspace.loaded", ended_at, workspace_id=self.workspace_id, **summary)
+        elif result["ok"] and self.tool_name == "search_metrics":
+            summary["candidates"] = [{k: m[k] for k in ("name", "description", "metric_type")}
+                                     for m in result["metrics"]]
+        elif result["ok"] and self.tool_name == "describe_metric":
+            summary["metric_definition"] = result
+        summary = policy.call_summary(summary)
+        if result["ok"] and self.tool_name in {"search_metrics", "describe_metric"}:
+            kind = "metric.searched" if self.tool_name == "search_metrics" else "metric.described"
+            self._event(db, kind, ended_at, response_summary=summary)
         stage = result.get("failure_stage")
         error = None if result["ok"] else {
             "code": result["code"], "stage": stage, "error_type": result.get("error_type"),
         }
         db.execute(
-            """UPDATE calls SET status=?,ended_at=?,duration_ms=?,response_summary=?,failure_stage=?,error=?
+            """UPDATE calls SET workspace_id=?,status=?,ended_at=?,duration_ms=?,response_summary=?,failure_stage=?,error=?
                WHERE call_id=?""",
-            (status, ended_at, duration, json.dumps(summary), stage, json.dumps(error) if error else None, self.call_id),
+            (self.workspace_id, status, ended_at, duration, json.dumps(summary), stage,
+             json.dumps(error) if error else None, self.call_id),
         )
         db.execute("UPDATE spans SET status=?, ended_at=? WHERE span_id=?", (status, ended_at, self.span_id))
         self._event(db, f"tool.{status}", ended_at, duration_ms=duration, response_summary=summary,
                     failure_stage=stage, error=error)
 
 
-def counts(db: sqlite3.Connection, trace_id: str) -> dict[str, int]:
+def counts(db: sqlite3.Connection, trace_id: str) -> dict[str, Any]:
     # An existing trace can be inspected read-only before the first schema upgrade.
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone():
-        return {"call_count": 0, "failed_call_count": 0}
-    total, failed = db.execute(
-        "SELECT count(*), count(CASE WHEN status='failed' THEN 1 END) FROM calls WHERE trace_id=?",
-        (trace_id,),
-    ).fetchone()
-    return {"call_count": total, "failed_call_count": failed}
+    stats = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone():
+        for row in db.execute(
+            """SELECT tool_name, count(*) AS call_count, sum(status='failed') AS failed_call_count,
+                      sum(status='running') AS running_call_count, coalesce(round(sum(duration_ms),3),0) AS duration_ms
+               FROM calls WHERE trace_id=? GROUP BY tool_name""", (trace_id,),
+        ):
+            values = dict(row)
+            tool = values.pop("tool_name")
+            stats[tool] = values
+    return {"tool_stats": stats, "call_count": sum(t["call_count"] for t in stats.values()),
+            "failed_call_count": sum(t["failed_call_count"] for t in stats.values())}
 
 
 def inspect(
@@ -139,9 +159,11 @@ def inspect(
                 WHERE c.trace_id=? AND c.call_id IN ({placeholders})""", (trace_id, *ids),
         ):
             item = dict(row)
-            item["arguments"] = policy.protect("arguments", json.loads(item["arguments"]))
+            item["arguments"] = policy.call_arguments(item["tool_name"], json.loads(item["arguments"]))
             for key in ("response_summary", "error"):
                 if item[key] is not None:
                     item[key] = json.loads(item[key])
+            if item["response_summary"]:
+                item["response_summary"] = policy.call_summary(item["response_summary"])
             items[item["call_id"]] = item
     return {view: [items[key] for key in ids], "next_cursor": page["next_cursor"]}

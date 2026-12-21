@@ -112,6 +112,7 @@ def read_frame(
     order_by: list[dict[str, Any]] | None = None, cursor: str | None = None,
     page_size: int | None = None, delivery_mode: str = "preview", format: str = "raw",
     amount_columns: list[str] | None = None, store_id: str | None = None,
+    response_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     active_store_id = store.store_id
     if store_id is not None and store_id != active_store_id:
@@ -167,7 +168,7 @@ def read_frame(
         "returned_row_count": limit, "preview_truncated": False, "truncated": False,
         "result_complete": False, "selection_complete": False, "next_cursor": _cursor(scope, len(selected)),
     }
-    remaining = MAX_RESPONSE_BYTES - len(_encode({**result, **footer, "rows": []}))
+    remaining = MAX_RESPONSE_BYTES - len(_encode({**result, **footer, **(response_fields or {}), "rows": []}))
     rows = []
     for values in page.itertuples(index=False, name=None):
         row = {field: _cell(value, field, amounts) for field, value in zip(fields, values)}

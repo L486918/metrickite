@@ -24,7 +24,7 @@ from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.frame_reader import read_frame
 from metrickite.runtime.session import SessionStore
 from metrickite.tracing.store import TraceStore
-from metrickite.tracing.policy import TracePolicy, fingerprint
+from metrickite.tracing.policy import TracePolicy
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog, load_catalog_from_yaml
 from metrickite.semantic.ossie_validator import (
@@ -105,7 +105,7 @@ def create_mcp_server(
         target_sessions: Path,
         *,
         strict_ossie: bool = False,
-    ) -> CompiledSemanticCatalog:
+    ) -> dict[str, Any]:
         nonlocal state
         # Keep compatibility-only models usable for analysis, but never give
         # them a business decision that the strict CLI would not issue.
@@ -126,7 +126,7 @@ def create_mcp_server(
         executor = DuckDBExecutor(None if files else target_db)
         store = SessionStore(target_sessions, policy=policy)
         # Publish a single workspace snapshot even if another tool is mid-call.
-        state = {
+        activated = {
             "catalog": loaded_catalog,
             "engine": AnalysisEngine(catalog=loaded_catalog, executor=executor, session_store=store),
             "model_path": str(target_model),
@@ -134,7 +134,8 @@ def create_mcp_server(
             "sessions_dir": target_sessions,
             "strict_error": strict_error,
         }
-        return loaded_catalog
+        state = activated
+        return activated
 
     def _normalize_db(raw: str | Path | None) -> Path | str:
         if raw is None or not str(raw).strip():
@@ -167,8 +168,11 @@ def create_mcp_server(
     trace_store = TraceStore(trace_root, policy)
     tracing.register(mcp, trace_store)
 
-    @mcp.tool(annotations={"readOnlyHint": True})
+    business_tool = tracing.business_tools(mcp, trace_store, lambda: state)
+
+    @business_tool(annotations={"readOnlyHint": True})
     def inspect_datasource(
+        workspace: dict[str, Any],
         data_path: str, offset: int = 0, limit: int = 50
     ) -> dict[str, Any]:
         """List physical tables, views or files and their loaded model coverage, even in standby.
@@ -176,14 +180,15 @@ def create_mcp_server(
         Pass a local DuckDB, Parquet, CSV or JSON path or a directory of data files.
         Follow next_offset for more tables (limit 1-100). Use tables[].name with describe_table.
         """
-        if policy.restricted and (data_path != state["db_path"] or policy.results != "raw"):
+        if policy.restricted and (data_path != workspace["db_path"] or policy.results != "raw"):
             return denied
         return inspection.inspect_datasource(
-            data_path, offset, limit, catalog=state["catalog"], db_path=state["db_path"]
+            data_path, offset, limit, catalog=workspace["catalog"], db_path=workspace["db_path"]
         )
 
-    @mcp.tool(annotations={"readOnlyHint": True})
+    @business_tool(annotations={"readOnlyHint": True})
     def describe_table(
+        workspace: dict[str, Any],
         data_path: str, table: str, offset: int = 0, limit: int = 50
     ) -> dict[str, Any]:
         """Read one table's row count, candidate keys, grain and column statistics without sample values.
@@ -191,7 +196,7 @@ def create_mcp_server(
         Use the logical name from inspect_datasource or an exact DuckDB schema.table.
         Follow next_offset for more columns (limit 1-100). No model is required.
         """
-        if policy.restricted and (data_path != state["db_path"] or policy.results != "raw"):
+        if policy.restricted and (data_path != workspace["db_path"] or policy.results != "raw"):
             return denied
         return inspection.describe_table(data_path, table, offset, limit)
 
@@ -199,10 +204,11 @@ def create_mcp_server(
     # to the original trusted local client, never across a scoped boundary.
     if not policy.restricted:
         for tool in discovery.TOOLS:
-            mcp.tool(annotations={"readOnlyHint": True})(tool)
+            business_tool(annotations={"readOnlyHint": True})(tool)
 
-    @mcp.tool()
+    @business_tool()
     def load_workspace(
+        workspace: dict[str, Any],
         model_path: str,
         db_path: str | None = None,
         sessions_dir: str | None = None,
@@ -212,21 +218,21 @@ def create_mcp_server(
         the DuckDB snapshot, local data file or data directory. :memory: has no audit inventory.
         """
         if policy.restricted and (
-            model_path != state["model_path"] or db_path not in (None, state["db_path"])
+            model_path != workspace["model_path"] or db_path not in (None, workspace["db_path"])
             or sessions_dir not in (None, str(resolved_sessions))
         ):
             return denied
         target_db: Path | str
         if db_path is not None and db_path.strip():
             target_db = ":memory:" if db_path.strip() == ":memory:" else Path(db_path)
-        elif state["db_path"] is not None:
-            target_db = ":memory:" if state["db_path"] == ":memory:" else Path(state["db_path"])
+        elif workspace["db_path"] is not None:
+            target_db = ":memory:" if workspace["db_path"] == ":memory:" else Path(workspace["db_path"])
         else:
             target_db = _discover_default_db()
 
-        target_sessions = Path(sessions_dir) if sessions_dir else state["sessions_dir"]
+        target_sessions = Path(sessions_dir) if sessions_dir else workspace["sessions_dir"]
         try:
-            loaded_catalog = _activate_workspace(
+            activated = _activate_workspace(
                 Path(model_path),
                 target_db,
                 target_sessions,
@@ -241,6 +247,8 @@ def create_mcp_server(
                 "repair_hint": "Check model_path, sessions_dir and their permissions.",
             }
 
+        workspace.update(activated)
+        loaded_catalog = activated["catalog"]
         return {
             "ok": True,
             "model_name": loaded_catalog.model_name,
@@ -253,9 +261,9 @@ def create_mcp_server(
         }
 
     def _audit(
+        workspace: dict[str, Any],
         scope: dict[str, Any] | None, baseline: dict[str, Any] | None, *, numeric_only: bool,
     ) -> dict[str, Any]:
-        workspace = state
         if workspace["catalog"] is None:
             return {**_no_model_error(), "status": "not_checked"}
         if baseline is not None and any(
@@ -268,8 +276,9 @@ def create_mcp_server(
             numeric_only=numeric_only,
         )
 
-    @mcp.tool(annotations={"destructiveHint": False})
+    @business_tool(annotations={"destructiveHint": False})
     def audit_model(
+        workspace: dict[str, Any],
         scope: dict[str, Any] | None = None, baseline: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Audit the loaded workspace. Pass CLI JSON objects, never paths.
@@ -280,10 +289,11 @@ def create_mcp_server(
         query, time_role and expected_columns. With baseline (see reconcile_metric), save new
         semantic frames. Check scopes[].accepted and checks[].next_step, not just ok.
         """
-        return _audit(scope, baseline, numeric_only=False)
+        return _audit(workspace, scope, baseline, numeric_only=False)
 
-    @mcp.tool(annotations={"destructiveHint": False})
+    @business_tool(annotations={"destructiveHint": False})
     def reconcile_metric(
+        workspace: dict[str, Any],
         scope: dict[str, Any] | None = None, baseline: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compare fresh semantic frames for audit_model's scope to an independent export.
@@ -294,32 +304,34 @@ def create_mcp_server(
         Use inspect_session with each session_id and frame_id for lineage. Only audit_model
         decides business acceptance. Missing evidence never passes.
         """
-        return _audit(scope, baseline, numeric_only=True)
+        return _audit(workspace, scope, baseline, numeric_only=True)
 
-    @mcp.tool()
+    @business_tool()
     def search_metrics(
+        workspace: dict[str, Any],
         query: str, layer: str | None = None, tag: str | None = None
     ) -> dict[str, Any]:
         """Search semantic catalog metrics by keyword, synonym, or ai_context, optionally filtered by layer or tag."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is None:
             return _no_model_error()
         return engine.search_metrics(query=query, layer=layer, tag=tag)
 
-    @mcp.tool()
-    def describe_metric(metric_name: str) -> dict[str, Any]:
+    @business_tool()
+    def describe_metric(workspace: dict[str, Any], metric_name: str) -> dict[str, Any]:
         """Inspect a metric's definition, expression, Ossie datatype, additivity, guardrails, allowed grains, and reachable dimensions."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is None:
             return _no_model_error()
         return engine.describe_metric(metric_name=metric_name)
 
-    @mcp.tool()
+    @business_tool()
     def validate_model(
+        workspace: dict[str, Any],
         raw_yaml: str, strict_ossie: bool = True
     ) -> dict[str, Any]:
         """Validate a draft Apache Ossie YAML semantic model against schema, vendor extension gates, and static constraints."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is not None:
             return engine.validate_model(raw_yaml=raw_yaml, strict_ossie=strict_ossie)
         try:
@@ -338,8 +350,9 @@ def create_mcp_server(
         except SemanticEngineError as exc:
             return exc.to_dict()
 
-    @mcp.tool()
+    @business_tool()
     def explain_query(
+        workspace: dict[str, Any],
         metrics: list[str],
         start_date: str | None = None,
         end_date: str | None = None,
@@ -353,7 +366,7 @@ def create_mcp_server(
         limit: int = 1000,
     ) -> dict[str, Any]:
         """Dry-run plan and compile a metric query into dialect SQL and join paths without querying the database."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is None:
             return _no_model_error()
         return policy.response(engine.explain_query(
@@ -370,8 +383,9 @@ def create_mcp_server(
             limit=limit,
         ))
 
-    @mcp.tool()
+    @business_tool()
     def query_metrics(
+        workspace: dict[str, Any],
         metrics: list[str],
         start_date: str | None = None,
         end_date: str | None = None,
@@ -384,20 +398,12 @@ def create_mcp_server(
         explicit_paths: dict[str, list[str]] | None = None,
         session_id: str | None = None,
         limit: int = 1000,
-        trace_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run a metric query over [start_date, end_date) and save a frame.
-
-        Optionally send trace_context with trace_id and optional parent_span_id,
-        host_tool_call_id, turn_id and correlation_id. Without it the call is standalone.
-        Check recording_status separately from the query's ok flag.
-        """
-        workspace = state
+        """Run a metric query over [start_date, end_date) and save a frame."""
         engine: AnalysisEngine | None = workspace["engine"]
-        workspace_id = policy.workspace_id or fingerprint([
-            workspace["model_path"], workspace["db_path"], str(workspace["sessions_dir"].resolve()),
-        ])
-        arguments = dict(
+        if engine is None:
+            return _no_model_error()
+        return policy.response(engine.query_metrics(
             metrics=metrics,
             dimensions=dimensions,
             start_date=start_date,
@@ -410,17 +416,11 @@ def create_mcp_server(
             explicit_paths=explicit_paths,
             session_id=session_id,
             limit=limit,
-        )
+        ))
 
-        def invoke() -> dict[str, Any]:
-            if engine is None:
-                return {**_no_model_error(), "failure_stage": "workspace"}
-            return engine.query_metrics(**arguments)
-
-        return trace_store.run_call("query_metrics", workspace_id, arguments, trace_context, invoke)
-
-    @mcp.tool()
+    @business_tool()
     def compare_periods(
+        workspace: dict[str, Any],
         metrics: list[str],
         current_start: str,
         current_end: str,
@@ -433,7 +433,7 @@ def create_mcp_server(
         session_id: str | None = None,
     ) -> dict[str, Any]:
         """Outer-align and compare current vs baseline period metrics with explicit presence flags."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is None:
             return _no_model_error()
         return policy.response(engine.compare_periods(
@@ -449,8 +449,9 @@ def create_mcp_server(
             session_id=session_id,
         ))
 
-    @mcp.tool()
+    @business_tool()
     def breakdown_contribution(
+        workspace: dict[str, Any],
         metric: str,
         current_start: str,
         current_end: str,
@@ -463,7 +464,7 @@ def create_mcp_server(
         session_id: str | None = None,
     ) -> dict[str, Any]:
         """Decompose period-over-period change along `by_dimension` (additive delta or exact Rate/Mix)."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is None:
             return _no_model_error()
         return policy.response(engine.breakdown_contribution(
@@ -479,18 +480,20 @@ def create_mcp_server(
             session_id=session_id,
         ))
 
-    @mcp.tool()
+    @business_tool()
     def inspect_session(
+        workspace: dict[str, Any],
         session_id: str, frame_id: str | None = None
     ) -> dict[str, Any]:
         """List session frame history or cold-load a specific frame's lineage, compiled SQL, and preview rows."""
-        engine: AnalysisEngine | None = state["engine"]
+        engine: AnalysisEngine | None = workspace["engine"]
         if engine is None:
             return _no_model_error()
         return policy.response(engine.inspect_session(session_id=session_id, frame_id=frame_id))
 
-    @mcp.tool(annotations={"readOnlyHint": True})
+    @business_tool(annotations={"readOnlyHint": True})
     def get_frame(
+        workspace: dict[str, Any],
         session_id: str,
         frame_id: str,
         columns: list[str] | None = None,
@@ -514,10 +517,13 @@ def create_mcp_server(
         """
         try:
             result = read_frame(
-                SessionStore(state["sessions_dir"], create=False, policy=policy), session_id, frame_id,
+                SessionStore(workspace["sessions_dir"], create=False, policy=policy), session_id, frame_id,
                 columns=columns, filters=filters, order_by=order_by, cursor=cursor,
                 page_size=page_size, delivery_mode=delivery_mode, format=format,
                 amount_columns=amount_columns, store_id=store_id,
+                # Budget for the larger failure envelope before selecting rows.
+                response_fields={"call_id": "f" * 32, "span_id": "f" * 16, "trace_id": "f" * 32,
+                                 "recording_status": "failed", "recording_error": "TRACE_STORE_ERROR"},
             )
             if policy.arguments != "raw":
                 result["filters"] = policy.protect("arguments", filters)

@@ -96,7 +96,8 @@ def test_standalone_and_rejected_contexts(tmp_path, model_yaml_path, warehouse_d
             for trace in (one, two):
                 assert (await call(client, "inspect_trace", trace_id=trace["trace_id"]))["call_count"] == 0
         with closing(sqlite3.connect(tmp_path / "traces/traces.sqlite3")) as db:
-            assert db.execute("SELECT count(*) FROM calls WHERE trace_id IS NULL").fetchone()[0] == 8
+            counts = db.execute("SELECT tool_name,count(*) FROM calls WHERE trace_id IS NULL GROUP BY tool_name")
+            assert dict(counts) == {"query_metrics": 8, "load_workspace": 1}
             row = db.execute("""SELECT c.status,s.status,s.parent_span_id,s.span_id FROM calls c
                                 JOIN spans s USING(call_id) WHERE c.call_id=?""", (standalone["call_id"],)).fetchone()
             assert row == ("completed", "completed", None, standalone["span_id"])

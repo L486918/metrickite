@@ -85,7 +85,9 @@ def _payload(kind: str, raw: Any) -> dict[str, Any]:
 
 def protected(policy: TracePolicy, kind: str, data: dict[str, Any]) -> dict[str, Any]:
     if kind == "tool.started":
-        return {**data, "arguments": policy.protect("arguments", data.get("arguments"))}
+        return {**data, "arguments": policy.call_arguments(data["tool_name"], data.get("arguments"))}
+    if kind in {"tool.completed", "tool.failed", "metric.searched", "metric.described"}:
+        return {**data, "response_summary": policy.call_summary(data["response_summary"])}
     if kind not in _TEXT_FIELDS and kind != "agent.decision":
         return data
     group = "question" if kind == "user.question" else (

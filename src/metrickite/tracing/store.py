@@ -218,11 +218,10 @@ class TraceStore:
             return _summary(db, _lookup(db, context.trace_id), self.policy)
 
     def run_call(
-        self, tool_name: str, workspace_id: str, arguments: dict[str, Any],
+        self, call: calls.Call, arguments: dict[str, Any],
         trace_context: dict[str, Any] | None, invoke: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
         """Commit the start before executing. A failed trace write cannot undo a query."""
-        call = calls.Call(tool_name, workspace_id)
         rejected = None
         recording_error = None
         try:
@@ -241,7 +240,7 @@ class TraceStore:
                         # Keep the rejected invocation standalone. Never write into another trace.
                         call.context = None
                         rejected = exc
-                call.start(db, parent, self.policy.protect("arguments", arguments))
+                call.start(db, parent, self.policy.call_arguments(call.tool_name, arguments))
         except ExecutionError as exc:
             recording_error = exc.code
 
@@ -255,15 +254,26 @@ class TraceStore:
             except Exception as exc:
                 result = {"ok": False, "code": "TOOL_EXECUTION_FAILED", "error_type": type(exc).__name__,
                           "message": "Tool execution failed.", "failure_stage": "execution"}
+        result = dict(result)
+        if not result["ok"]:
+            result.setdefault("code", "TOOL_EXECUTION_FAILED")
+            stage = "execution"
+            if result["code"] == "NO_MODEL_LOADED" or call.tool_name == "load_workspace":
+                stage = "workspace"
+            elif result["code"] == "ACCESS_DENIED":
+                stage = "authorization"
+            elif result.get("error_type") == "StructuredQueryError" or call.tool_name == "validate_model":
+                stage = "validation"
+            elif call.tool_name in {"get_frame", "inspect_session"}:
+                stage = "frame_read"
+            result.setdefault("failure_stage", stage)
         if not recording_error:
             try:
                 with self._transaction(write=True) as db:
-                    call.finish(db, result)
+                    call.finish(db, result, self.policy)
             except ExecutionError as exc:
                 recording_error = exc.code
-        response = self.policy.response(result)
-        if not result["ok"]:
-            response["failure_stage"] = result["failure_stage"]
+        response = result
         response.update(call_id=call.call_id, span_id=call.span_id, trace_id=call.trace_id,
                         recording_status="failed" if recording_error else "recorded")
         if recording_error:

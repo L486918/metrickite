@@ -100,7 +100,7 @@ def test_standby_draft_and_missing_evidence(standby):
                 assert name in prompt
                 tool = tools[name]
                 schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
-                assert set(schema["properties"]) == {"scope", "baseline"}
+                assert set(schema["properties"]) == {"scope", "baseline", "trace_context"}
                 for prop in schema["properties"].values():
                     assert any(t.get("type") == "object" for t in prop.get("anyOf", [prop]))
                 error = await _call(client, name, scope=_SCOPE)

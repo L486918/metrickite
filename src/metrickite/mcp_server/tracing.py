@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from inspect import Parameter, signature
+from typing import Any, Callable
 
 from fastmcp import FastMCP
 
 from metrickite.errors import SemanticEngineError, StructuredQueryError
+from metrickite.tracing.calls import Call
 from metrickite.tracing.context import TraceContext
+from metrickite.tracing.policy import fingerprint
 from metrickite.tracing.store import FINISH_STATES, TraceStore
 
 
@@ -99,3 +102,48 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
             )
         except SemanticEngineError as exc:
             return exc.to_dict()
+
+
+def business_tools(mcp: FastMCP, store: TraceStore, current: Callable[[], dict[str, Any]]) -> Callable:
+    """Expose one optional context on business tools, keeping the workspace server-only."""
+    def workspace_id(workspace: dict[str, Any]) -> str:
+        return store.policy.workspace_id or fingerprint([
+            workspace["model_path"], workspace["db_path"], str(workspace["sessions_dir"].resolve()),
+        ])
+
+    def tool(**options: Any) -> Callable:
+        def register_tool(fn: Callable) -> Any:
+            original = signature(fn, eval_str=True)
+            params = [p for p in original.parameters.values() if p.name != "workspace"]
+            params.append(Parameter("trace_context", Parameter.KEYWORD_ONLY, default=None,
+                                    annotation=dict[str, Any] | None))
+            public = original.replace(parameters=params)
+
+            def traced(**kwargs: Any) -> dict[str, Any]:
+                bound = public.bind(**kwargs)
+                bound.apply_defaults()
+                args = bound.arguments
+                context = args.pop("trace_context")
+                workspace = current().copy()
+                call = Call(fn.__name__, workspace_id(workspace))
+
+                def invoke() -> dict[str, Any]:
+                    if "workspace" not in original.parameters:
+                        return fn(**args)
+                    result = fn(workspace, **args)
+                    if call.tool_name == "load_workspace" and result["ok"]:
+                        call.workspace_id = workspace_id(workspace)
+                    return result
+
+                return store.run_call(call, args, context, invoke)
+
+            traced.__name__ = fn.__name__
+            traced.__doc__ = (fn.__doc__ or "") + (
+                "\n\nOptional trace_context accepts trace_id, parent_span_id, host_tool_call_id, "
+                "turn_id and correlation_id. Omit it for a standalone call. Check recording_status separately."
+            )
+            traced.__signature__ = public
+            traced.__annotations__ = {p.name: p.annotation for p in params} | {"return": public.return_annotation}
+            return mcp.tool(**options)(traced)
+        return register_tool
+    return tool

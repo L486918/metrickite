@@ -115,6 +115,29 @@ class TracePolicy:
             raise StructuredQueryError("ACCESS_DENIED", "Resource unavailable.")
         return self.protect(field, value)
 
+    def call_arguments(self, tool: str, args: Any) -> Any:
+        if not isinstance(args, dict) or self.arguments != "raw":
+            return self.protect("arguments", args)
+        result = dict(args)
+        if tool in {"audit_model", "reconcile_metric"} and isinstance(result.get("baseline"), dict):
+            # Never duplicate an independent export's rows or SQL inside tool events.
+            baseline = result["baseline"]
+            result["baseline"] = {k: baseline[k] for k in ("source", "catalog_version", "data_version")
+                                  if k in baseline and isinstance(baseline[k], str)}
+        if tool == "validate_model" and self.sql != "raw":
+            result["raw_yaml"] = self.protect("sql", args.get("raw_yaml"))
+        return result
+
+    def call_summary(self, summary: dict[str, Any]) -> dict[str, Any]:
+        result = dict(summary)
+        for key in ("metric_definition", "candidates"):
+            if key in result:
+                for category in ("arguments", "sql", "results"):
+                    if getattr(self, category) != "raw":
+                        result[key] = self.protect(category, result[key])
+                        break
+        return result
+
     def frame_metadata(self, meta: dict[str, Any]) -> dict[str, Any]:
         result = dict(meta)
         for name in ("compiled_sql", "limit_probe_sql"):
@@ -137,6 +160,7 @@ class TracePolicy:
             return payload
         if not payload.get("ok"):
             return {"ok": False, "code": payload.get("code", "QUERY_FAILED"),
+                    **({"failure_stage": payload["failure_stage"]} if "failure_stage" in payload else {}),
                     "message": "Request failed. Diagnostic details are restricted."}
         result = self.frame_metadata(payload)
         if self.results != "raw":
