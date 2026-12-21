@@ -84,6 +84,9 @@ def evaluate(trace, result, read):
     if trace["gaps"]:
         raise Incomplete(", ".join(trace["gaps"]))
     scope, checks = result["verification_scope"], result["checks"]
+    if trace["claim"].get("claim_type") in ("rank", "top_n"):
+        ranking(trace, result, read)
+        return
     actual = calculate(trace, checks, read)
     declared = number(result["declared_value"])
     result.update(computed_value=str(actual), difference=str(declared - actual))
@@ -237,3 +240,86 @@ def derived(trace, checks):
     if trace["claim"].get("unit") != unit:
         checks.append({"check": "output_unit", "expected": unit, "passed": False})
     return result
+
+
+def ranking(trace, result, read):
+    import pandas as pd
+    from metrickite.runtime.executor import to_json_scalar
+
+    claim = trace["claim"]
+    candidates = [e for e in trace["evidence"] if e.get("evidence_type") == "candidates"]
+    if len(candidates) != 1 or candidates[0].get("scope") != "global":
+        raise Incomplete("global_candidate_set")
+    ev = candidates[0]
+    df, meta = read(ev["frame_ref_id"])
+    if (meta.get("frame_complete") is not True or meta.get("limit_truncated") is not False
+            or len(df) < 2 or ev.get("row_selector")):
+        raise Incomplete("incomplete_candidate_set")
+    params = {}
+    for step in trace["transformations"]:
+        if step["operation"] not in {"rank", "sort", "select_top_n"}:
+            raise Unsupported("ranking_input_operation")
+        if any(p.get("frame_ref_id", ev["frame_ref_id"]) != ev["frame_ref_id"] or "batch_id" in p
+               for p in step["inputs"]):
+            raise Incomplete("candidate_source")
+        params.update(step.get("parameters", {}))
+    if not {"key", "metric", "direction", "ties", "null_keys", "null_values"} <= params.keys():
+        raise Incomplete("ranking_rules")
+    key, metric = params["key"], params["metric"]
+    if not {key, metric} <= set(ev["columns"]):
+        raise Incomplete("ranking_columns")
+    if (params["direction"] not in ("asc", "desc") or params["ties"] not in ("dense", "competition", "ordinal")
+            or params["null_keys"] not in ("include", "exclude")
+            or params["null_values"] not in ("first", "last", "exclude")):
+        raise Unsupported("ranking_policy")
+    present, nulls, seen = [], [], set()
+    for name, amount in df[[key, metric]].itertuples(index=False, name=None):
+        name = None if pd.isna(name) else to_json_scalar(name)
+        if name in (None, "") and params["null_keys"] == "exclude":
+            continue
+        if name in seen:
+            raise Incomplete("ambiguous_candidate_key")
+        seen.add(name)
+        if pd.isna(amount):
+            if params["null_values"] != "exclude":
+                nulls.append((name, None))
+        else:
+            present.append((name, number(amount)))
+    # Python's stable sort preserves persisted row order as the final tie breaker.
+    present.sort(key=lambda pair: pair[1], reverse=params["direction"] == "desc")
+    ordered = nulls + present if params["null_values"] == "first" else present + nulls
+    if not ordered:
+        raise Incomplete("empty_candidates")
+    result["checks"].append({"check": "candidate_scope", "passed": True, "count": len(ordered), "rules": params})
+    if claim["claim_type"] == "rank":
+        if "target" not in claim:
+            raise Incomplete("target")
+        rank, dense, prior = 0, 0, object()
+        for idx, (name, value) in enumerate(ordered, 1):
+            if value != prior or params["ties"] == "ordinal":
+                dense += 1
+                rank = dense if params["ties"] == "dense" else idx
+            prior = value
+            if name == claim["target"]:
+                break
+        else:
+            raise Incomplete("target_not_found")
+        actual = rank
+        result["difference"] = str(number(claim.get("value")) - rank)
+        passed = number(claim["value"]) == rank
+    else:
+        n, boundary = params.get("n"), params.get("boundary")
+        if type(n) is not int or n < 1 or boundary not in ("exact", "include_ties"):
+            raise Incomplete("top_n_boundary")
+        if not isinstance(claim.get("value"), list):
+            raise Incomplete("ordered_members")
+        if boundary == "include_ties":
+            while n < len(ordered) and ordered[n][1] == ordered[n - 1][1]:
+                n += 1
+        actual = [x[0] for x in ordered[:n]]
+        passed = claim["value"] == actual
+        result["difference"] = {"missing": [x for x in actual if x not in claim["value"]],
+                                "unexpected": [x for x in claim["value"] if x not in actual]}
+    result.update(computed_value=actual, status="verified" if passed else "mismatch",
+                  reason="matched" if passed else "ranking_differs")
+    result["checks"].append({"check": claim["claim_type"], "passed": passed, "expected": actual})

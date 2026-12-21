@@ -139,6 +139,8 @@ def source(db, policy, sessions, ev, gaps):
         dims, cols = ev.get("row_selector", {}), ev.get("columns", [])
         if not cols or not set(cols).union(dims) <= set(df.columns):
             gaps.append("missing_columns")
+        elif ev.get("evidence_type") == "candidates":
+            result["candidate_count"] = len(df)
         elif not dims:
             gaps.append("missing_selector")
         else:
