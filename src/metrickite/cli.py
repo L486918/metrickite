@@ -511,6 +511,7 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--model", help="Path to Apache Ossie YAML file or directory.")
     serve_parser.add_argument("--db", help="DuckDB file path or ':memory:'.")
     serve_parser.add_argument("--sessions-dir", help="Directory for persisted session frames.")
+    serve_parser.add_argument("--traces-dir", help="Independent directory for persisted SQLite traces.")
     serve_parser.add_argument("--name", help="MCP server name announced during handshake.")
 
     return parser
@@ -564,6 +565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             db_path=args.db,
             sessions_dir=args.sessions_dir,
             server_name=args.name,
+            traces_dir=args.traces_dir,
         )
         return 0
 

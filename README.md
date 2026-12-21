@@ -77,6 +77,15 @@ metrickite mcp-config --model /path/to/model.yaml --db :memory:
 
 > **提示**：在 macOS 桌面客户端中，若 GUI 环境未继承终端 `PATH` 导致找不到 `metrickite-mcp` 或 `uv`，请运行 `which metrickite-mcp` / `which uv` 并填入绝对路径。
 
+## 通过 MCP 记录分析任务
+
+`metrickite-mcp` 和 `metrickite serve` 使用 `.metrickite/traces/traces.sqlite3` 保存任务、Span 和事件。可通过 `--traces-dir` 或 `METRICKITE_TRACES_DIR` 指定独立目录。切换模型或 Session 目录不会切换追溯库。当前适合单用户本地运行，问题和元数据以原文写入，请勿将同一个目录共享给不受信任的客户端。
+
+1. 调用 `start_trace(question="各品牌的销售额？", turn_id="1")`，保存返回的 `trace_id`。也可以传入 32 位非全零十六进制 ID。用相同 ID 和创建参数重试时返回已有任务。
+2. 需要用户澄清时调用 `start_trace(trace_id=tid, action="wait")`。收到回复后调用 `start_trace(trace_id=tid, action="resume", turn_id="2")`。
+3. 调用 `finish_trace(trace_id=tid, status="completed")` 结束任务。另有 `failed`、`cancelled` 和 `interrupted` 三种状态。其中只有 `interrupted` 允许恢复。
+4. 在同一追溯库调用 `inspect_trace(trace_id=tid)` 获取摘要，或传入 `view="timeline"` 查看事件。未采集最终回答时，已完成任务的 `capture_completeness` 仍为 `partial`。
+
 ## 常用 CLI 命令速查
 
 ```bash

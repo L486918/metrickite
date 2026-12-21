@@ -1,0 +1,215 @@
+"""Atomic SQLite persistence for analysis lifecycles and their events."""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any, Iterator
+from uuid import uuid4
+
+from metrickite.errors import ExecutionError, StructuredQueryError
+from metrickite.tracing.context import TraceContext, normalize_id
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id TEXT PRIMARY KEY,
+    root_span_id TEXT NOT NULL UNIQUE,
+    attributes TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE TABLE IF NOT EXISTS spans (
+    span_id TEXT PRIMARY KEY,
+    trace_id TEXT REFERENCES traces(trace_id),
+    call_id TEXT,
+    parent_span_id TEXT,
+    operation TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    sequence_no INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_version TEXT NOT NULL,
+    event_id TEXT UNIQUE NOT NULL,
+    trace_id TEXT REFERENCES traces(trace_id),
+    span_id TEXT REFERENCES spans(span_id),
+    call_id TEXT,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    metadata TEXT
+);
+CREATE INDEX IF NOT EXISTS events_trace_seq ON events(trace_id, sequence_no);
+"""
+
+FINISH_STATES = {"completed", "failed", "cancelled", "interrupted"}
+_TRANSITIONS = {
+    "running": FINISH_STATES | {"waiting_for_user"},
+    "waiting_for_user": FINISH_STATES | {"running"},
+    "interrupted": {"running"},
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _lookup(db: sqlite3.Connection, trace_id: str) -> sqlite3.Row:
+    row = db.execute("SELECT * FROM traces WHERE trace_id = ?", (trace_id,)).fetchone()
+    if row is None:
+        raise StructuredQueryError("TRACE_NOT_FOUND", "Trace unavailable in this trace store.")
+    return row
+
+
+def _event(
+    db: sqlite3.Connection, trace: sqlite3.Row, event_type: str,
+    payload: dict[str, Any], occurred_at: str, *, source: str = "metrickite",
+) -> None:
+    db.execute(
+        """INSERT INTO events
+           (schema_version, event_id, trace_id, span_id, event_type, source, payload, occurred_at, recorded_at)
+           VALUES ('1.0', ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (uuid4().hex, trace["trace_id"], trace["root_span_id"], event_type,
+         source, _json(payload), occurred_at, _now()),
+    )
+
+
+def _summary(db: sqlite3.Connection, trace: sqlite3.Row, *, timeline: bool = False) -> dict[str, Any]:
+    result = dict(trace)
+    result.update(json.loads(result.pop("attributes")))
+    scope = (trace["trace_id"],)
+    question = db.execute(
+        """SELECT payload FROM events WHERE trace_id = ? AND event_type = 'user.question'
+           ORDER BY sequence_no LIMIT 1""", scope,
+    ).fetchone()
+    result["question"] = json.loads(question["payload"])["question"] if question else None
+    result["event_ids"] = [
+        row["event_id"] for row in db.execute(
+            "SELECT event_id FROM events WHERE trace_id = ? ORDER BY sequence_no", scope,
+        )
+    ]
+    if timeline:
+        result["events"] = [
+            {**dict(row), "payload": json.loads(row["payload"]),
+             "metadata": json.loads(row["metadata"]) if row["metadata"] else None}
+            for row in db.execute("SELECT * FROM events WHERE trace_id = ? ORDER BY sequence_no", scope)
+        ]
+    missing = [] if result["question"] else ["user_question"]
+    if trace["status"] == "completed":
+        missing.append("final_answer")
+    result.update(
+        ok=True, capture_completeness="partial" if missing else "unknown",
+        missing_items=missing, unverified_claim_count=0,
+    )
+    return result
+
+
+class TraceStore:
+    """One connection per operation. Readers see a snapshot, writers serialize before lookup."""
+
+    def __init__(self, root: Path | str):
+        self.path = Path(root).resolve() / "traces.sqlite3"
+
+    @contextmanager
+    def _transaction(self, *, write: bool) -> Iterator[sqlite3.Connection]:
+        try:
+            if write:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            elif not self.path.exists():
+                raise StructuredQueryError("TRACE_NOT_FOUND", "Trace unavailable in this trace store.")
+            mode = "rwc" if write else "ro"
+            with closing(sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys = ON")
+                if write:
+                    db.executescript(_SCHEMA)
+                with db:
+                    db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                    yield db
+        except (sqlite3.Error, OSError) as exc:
+            raise ExecutionError(
+                "TRACE_STORE_ERROR", "Trace storage operation failed.",
+                repair_hint="Check the configured trace directory and database permissions.",
+            ) from exc
+
+    def start(
+        self, *, trace_id: str | None = None, question: str | None = None,
+        conversation_id: str | None = None, turn_id: str | None = None,
+        host_name: str | None = None, host_session_id: str | None = None,
+        related_trace_ids: list[str] | None = None, metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        context = TraceContext(uuid4().hex if trace_id is None else trace_id, turn_id=turn_id)
+        related = sorted({normalize_id(value) for value in related_trace_ids or []})
+        if context.trace_id in related:
+            raise StructuredQueryError("INVALID_RELATED_TRACE", "A trace cannot reference itself.")
+        attributes = _json({
+            "conversation_id": conversation_id, "turn_id": turn_id, "host_name": host_name,
+            "host_session_id": host_session_id, "related_trace_ids": related, "metadata": metadata or {},
+        })
+        with self._transaction(write=True) as db:
+            previous = db.execute("SELECT * FROM traces WHERE trace_id = ?", (context.trace_id,)).fetchone()
+            if previous:
+                summary = _summary(db, previous)
+                if previous["attributes"] != attributes or question != summary["question"]:
+                    raise StructuredQueryError("TRACE_CONFLICT", "Trace ID already has different creation data.")
+                return summary
+
+            for related_id in related:
+                _lookup(db, related_id)
+            now = _now()
+            span_id = uuid4().hex[:16]
+            db.execute(
+                """INSERT INTO traces (trace_id, root_span_id, attributes, status, started_at)
+                   VALUES (?, ?, ?, 'running', ?)""", (context.trace_id, span_id, attributes, now),
+            )
+            db.execute(
+                """INSERT INTO spans (span_id, trace_id, operation, source, status, started_at)
+                   VALUES (?, ?, 'analysis', 'metrickite', 'running', ?)""", (span_id, context.trace_id, now),
+            )
+            trace = _lookup(db, context.trace_id)
+            _event(db, trace, "trace.started", {"turn_id": context.turn_id}, now)
+            if question is not None:
+                _event(db, trace, "user.question", {"question": question, "turn_id": turn_id}, now, source="agent")
+            return _summary(db, trace)
+
+    def transition(self, context: TraceContext, status: str) -> dict[str, Any]:
+        with self._transaction(write=True) as db:
+            trace = _lookup(db, context.trace_id)
+            old = trace["status"]
+            if old == status:
+                return _summary(db, trace)
+            if status not in _TRANSITIONS.get(old, set()):
+                raise StructuredQueryError("INVALID_TRACE_TRANSITION", f"Cannot change {old} to {status}.")
+            now = _now()
+            ended_at = now if status in FINISH_STATES else None
+            db.execute(
+                "UPDATE traces SET status = ?, ended_at = ? WHERE trace_id = ?",
+                (status, ended_at, context.trace_id),
+            )
+            db.execute(
+                "UPDATE spans SET status = ?, ended_at = ? WHERE span_id = ?",
+                (status, ended_at, trace["root_span_id"]),
+            )
+            event_type = "trace.resumed" if status == "running" else f"trace.{status}"
+            _event(db, trace, event_type, {"from": old, "status": status, "turn_id": context.turn_id}, now)
+            return _summary(db, _lookup(db, context.trace_id))
+
+    def inspect(self, trace_id: str, view: str = "summary") -> dict[str, Any]:
+        if view not in {"summary", "timeline"}:
+            raise StructuredQueryError("INVALID_TRACE_VIEW", "Use summary or timeline.")
+        trace_id = normalize_id(trace_id)
+        with self._transaction(write=False) as db:
+            return _summary(db, _lookup(db, trace_id), timeline=view == "timeline")

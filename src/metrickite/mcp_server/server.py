@@ -11,7 +11,7 @@ from typing import Any, Sequence
 from fastmcp import FastMCP
 
 from metrickite.errors import SemanticEngineError
-from metrickite.mcp_server import acceptance, discovery, inspection
+from metrickite.mcp_server import acceptance, discovery, inspection, tracing
 from metrickite.mcp_server.sop import render_analyst_sop
 from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.runtime.engine import (
@@ -22,6 +22,7 @@ from metrickite.runtime.engine import (
 )
 from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.session import SessionStore
+from metrickite.tracing.store import TraceStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog, load_catalog_from_yaml
 from metrickite.semantic.ossie_validator import (
@@ -78,6 +79,7 @@ def create_mcp_server(
     db_path: str | Path | None = None,
     sessions_dir: str | Path | None = None,
     server_name: str | None = None,
+    traces_dir: str | Path | None = None,
 ) -> FastMCP:
     """Create and configure the MetricKite FastMCP server (supports zero-model Standby Mode)."""
     explicit_model_raw = model_path if model_path is not None else os.environ.get("METRICKITE_MODEL_PATH")
@@ -156,6 +158,8 @@ def create_mcp_server(
         or "metrickite"
     )
     mcp = FastMCP(resolved_name)
+    trace_root = traces_dir or os.environ.get("METRICKITE_TRACES_DIR") or Path.cwd() / ".metrickite/traces"
+    tracing.register(mcp, TraceStore(trace_root))
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def inspect_datasource(
@@ -537,6 +541,7 @@ def create_mcp_server(
             "inspect_datasource", "describe_table", *(tool.__name__ for tool in discovery.TOOLS),
         ]
         payload["audit_tools"] = ["audit_model", "reconcile_metric"]
+        payload["trace_tools"] = ["start_trace", "finish_trace", "inspect_trace"]
         payload["audit_limits"] = acceptance.LIMITS
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
@@ -548,6 +553,7 @@ def run_mcp_server(
     db_path: str | Path | None = None,
     sessions_dir: str | Path | None = None,
     server_name: str | None = None,
+    traces_dir: str | Path | None = None,
 ) -> None:
     """Create and run the MetricKite (溯鸢) FastMCP server over stdio."""
     server = create_mcp_server(
@@ -555,6 +561,7 @@ def run_mcp_server(
         db_path=db_path,
         sessions_dir=sessions_dir,
         server_name=server_name,
+        traces_dir=traces_dir,
     )
     server.run(transport="stdio")
 
@@ -581,6 +588,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Directory for persisted Parquet/JSON session frames.",
     )
     parser.add_argument(
+        "--traces-dir",
+        help="Independent directory for persisted SQLite traces.",
+    )
+    parser.add_argument(
         "--name",
         dest="server_name",
         help="MCP server name announced during handshake.",
@@ -591,6 +602,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         db_path=args.db_path,
         sessions_dir=args.sessions_dir,
         server_name=args.server_name,
+        traces_dir=args.traces_dir,
     )
 
 

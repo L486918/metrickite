@@ -47,6 +47,9 @@ def test_mcp_closed_loop_investigation(
                 "compare_periods",
                 "breakdown_contribution",
                 "inspect_session",
+                "start_trace",
+                "finish_trace",
+                "inspect_trace",
             }
 
             # 1b. Verify built-in SOP prompt and catalog/capabilities resources
