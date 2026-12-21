@@ -122,11 +122,13 @@ def register(mcp: FastMCP, store: TraceStore) -> None:
     def trace_value(
         trace_id: str | None = None, binding_id: str | None = None, claim_id: str | None = None,
         answer_event_id: str | None = None, location: dict[str, Any] | None = None, value: Any = None,
+        artifact_id: str | None = None, artifact_version: str | None = None,
     ) -> dict[str, Any]:
-        """Resolve a binding, claim or trace plus location/value. Multiple matches return candidates."""
+        """Resolve a binding, claim or trace plus location/value, or artifact_id and location. Multiple matches return candidates."""
         try:
             return store.trace_value(trace_id, binding_id, claim_id, answer_event_id=answer_event_id,
-                                     location=location, value=value)
+                                     location=location, value=value, artifact_id=artifact_id,
+                                     artifact_version=artifact_version)
         except SemanticEngineError as exc:
             return exc.to_dict()
 

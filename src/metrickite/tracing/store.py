@@ -370,7 +370,8 @@ class TraceStore:
 
     def trace_value(self, trace_id=None, binding_id=None, claim_id=None, **filters):
         with self._transaction(write=False) as db:
-            tid = conclusions.resolve_trace(db, normalize_id(trace_id) if trace_id else None, binding_id, claim_id)
+            tid = conclusions.resolve_trace(db, normalize_id(trace_id) if trace_id else None, binding_id, claim_id,
+                                            filters.get("artifact_id"))
             summary = _summary(db, _lookup(db, tid), self.policy, include_ids=False)
             return conclusions.lookup(db, self.policy, self.sessions, summary, binding_id=binding_id,
                                       claim_id=claim_id, **filters)

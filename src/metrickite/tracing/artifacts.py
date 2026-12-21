@@ -77,3 +77,13 @@ def inspect(db, policy, tid, artifact_id=None, offset=0, download=False):
     if artifact_id and not items:
         raise StructuredQueryError("ARTIFACT_NOT_FOUND", "Artifact unavailable.")
     return {"artifacts": items}
+
+
+def validate_location(info, binding):
+    coordinates = {"excel": ({"sheet", "cell"},), "csv": ({"row_id", "field"},),
+                   "chart": ({"chart_id", "series", "point"},), "html": ({"element_id"}, {"evidence_id"})}
+    loc = binding.get("location")
+    if (not isinstance(loc, dict) or not any(fields <= loc.keys() for fields in coordinates[info["kind"]])
+            or binding.get("artifact_version", info["version"]) != info["version"]
+            or binding.get("location_type", info["kind"]) != info["kind"]):
+        raise StructuredQueryError("INVALID_ARTIFACT_LOCATION", "Supply coordinates for this file version.")

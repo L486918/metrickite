@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from metrickite.errors import SemanticEngineError, StructuredQueryError
-from metrickite.tracing import frames, queries, transforms
+from metrickite.tracing import artifacts, frames, queries, transforms
 from metrickite.tracing.events import protected
 
 SCHEMA = """
@@ -65,8 +65,16 @@ def register(db, policy, tid, payload):
                     "SELECT 1 FROM events WHERE trace_id=? AND event_type='agent.answer' AND event_id=?",
                     (tid, version)).fetchone(), "Answer version unavailable.")
             if kind == "bindings":
-                require(version and json.loads(parent[0]).get("answer_event_id", version) == version,
-                        "Bind a single answer version.")
+                aid = row.get("artifact_id")
+                if aid is None:
+                    require(version and json.loads(parent[0]).get("answer_event_id", version) == version,
+                            "Bind a single answer version.")
+                else:
+                    require(isinstance(aid, str) and aid, "Provide artifact_id.")
+                    info = artifacts.inspect(db, policy, tid, aid)["artifacts"][0]
+                    require(info["status"] == "available", "Cannot bind an unavailable artifact.")
+                    artifacts.validate_location(info, row)
+                    row["artifact_version"] = info["version"]
                 loc = row.get("location")
                 require(isinstance(loc, dict) and loc and "display_value" in row, "Missing display coordinate.")
                 if row.get("location_type") == "markdown":
@@ -154,7 +162,12 @@ def same_value(left, right):
         return left == right
 
 
-def resolve_trace(db, tid, binding_id, claim_id):
+def resolve_trace(db, tid, binding_id, claim_id, artifact_id=None):
+    if artifact_id is not None:
+        row = db.execute("SELECT trace_id FROM artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+        if not row or not row[0] or tid not in (None, row[0]):
+            raise StructuredQueryError("ARTIFACT_NOT_FOUND", "Artifact unavailable.")
+        tid = row[0]
     for kind, key in (("bindings", binding_id), ("claims", claim_id)):
         if key is None:
             continue
@@ -167,15 +180,30 @@ def resolve_trace(db, tid, binding_id, claim_id):
 
 
 def lookup(db, policy, sessions, summary, *, binding_id=None, claim_id=None, location=None,
-           value=None, answer_event_id=None):
+           value=None, answer_event_id=None, artifact_id=None, artifact_version=None):
     tid = summary["trace_id"]
+    attached = {}
+    if artifact_id:
+        info = artifacts.inspect(db, policy, tid, artifact_id)["artifacts"][0]
+        if artifact_version is not None and artifact_version != info["version"]:
+            raise StructuredQueryError("ARTIFACT_VERSION_MISMATCH", "Wrong file version.")
+        attached[artifact_id] = info
     records = items(db, policy, tid)
     matches = [b for b in records["bindings"]
                if (not binding_id or b["binding_id"] == binding_id)
+               and (not artifact_id or b.get("artifact_id") == artifact_id)
                and (not claim_id or b["claim_id"] == claim_id)
                and (not answer_event_id or b.get("answer_event_id") == answer_event_id)
                and (location is None or b.get("location") == location)
                and (value is None or any(same_value(value, b.get(k)) for k in ("display_value", "raw_value")))]
+    for match in matches:
+        aid = match.get("artifact_id")
+        if aid and aid not in attached:
+            attached[aid] = artifacts.inspect(db, policy, tid, aid)["artifacts"][0]
+    invalid = [a for a in attached.values() if a["status"] != "available"]
+    if invalid:
+        return {"ok": True, "trace_id": tid, "artifacts": invalid,
+                "gaps": ["artifact_" + a["status"] for a in invalid]}
     if binding_id or location is not None or value is not None or not claim_id:
         if len(matches) != 1:
             return {"ok": True, "trace_id": tid, "candidates": matches, "ambiguous": len(matches) > 1,
@@ -200,6 +228,6 @@ def lookup(db, policy, sessions, summary, *, binding_id=None, claim_id=None, loc
                              AND event_type IN ('agent.decision','agent.assumption','user.clarification',
                              'agent.clarification') ORDER BY sequence_no""", (tid,)):
         context.append({**dict(row), "payload": protected(policy, row["event_type"], json.loads(row["payload"]))})
-    return {**graph, "ok": True, "trace_id": tid, "question": summary["question"], "context": context,
+    return {**graph, "artifacts": list(attached.values()), "ok": True, "trace_id": tid, "question": summary["question"], "context": context,
             "answers": summary["answers"], "claim": claim, "bindings": matches, "evidence": sources,
             "verification_status": claim["verification_status"], "gaps": list(dict.fromkeys(gaps))}
