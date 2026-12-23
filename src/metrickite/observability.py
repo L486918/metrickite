@@ -98,14 +98,25 @@ def enrich_tool_span(tool_name: str, result: Any) -> None:
         answer_hash = review.get("answer_hash")
         if isinstance(answer_hash, str) and answer_hash:
             span.set_attribute("metrickite.answer_hash", answer_hash)
+        review_evidence_ids = review.get("evidence_ids")
+        if isinstance(review_evidence_ids, list):
+            values = [value for value in review_evidence_ids if isinstance(value, str) and value]
+            if values:
+                span.set_attribute("metrickite.evidence_ids", values)
         langfuse_attributes = review.get("langfuse_attributes")
         if isinstance(langfuse_attributes, dict):
             for key in (
-                "metrickite.has_llm_numbers", "metrickite.warnings_complete",
+                "metrickite.has_llm_numbers", "metrickite.evidence_ids", "metrickite.warnings_complete",
                 "metrickite.delivery_verified",
             ):
-                if key in langfuse_attributes and isinstance(langfuse_attributes[key], bool):
-                    span.set_attribute(key, langfuse_attributes[key])
+                value = langfuse_attributes[key]
+                if key == "metrickite.evidence_ids":
+                    if isinstance(value, list):
+                        values = [item for item in value if isinstance(item, str) and item]
+                        if values:
+                            span.set_attribute(key, values)
+                elif isinstance(value, bool):
+                    span.set_attribute(key, value)
         gaps = result.get("delivery_gaps")
         if gaps:
             span.set_attribute("metrickite.delivery_gap_count", len(gaps))
