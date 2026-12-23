@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from fastmcp import Client
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import INVALID_SPAN_CONTEXT, StatusCode
 
 from metrickite import observability
 from metrickite.mcp_server.server import create_mcp_server
@@ -113,7 +113,7 @@ def test_offline_inspect_session_and_failure_stages(
 def test_otel_span_enrichment_and_sql_toggle(monkeypatch) -> None:
     span = _FakeSpan("tool.query_metrics")
     tracer = _FakeTracer()
-    monkeypatch.setattr(observability.trace, "get_current_span", lambda: span)
+    monkeypatch.setattr(observability.trace, "get_current_span", lambda *args, **kwargs: span)
     monkeypatch.setattr(observability.trace, "get_tracer", lambda _name: tracer)
 
     payload = {
@@ -127,6 +127,13 @@ def test_otel_span_enrichment_and_sql_toggle(monkeypatch) -> None:
         "limit_truncated": False,
         "preview_truncated": True,
         "citation": "session=s_1 / frame=f_001 | catalog=sha256:abc | rows=50/356 (preview_truncated=true, limit_truncated=false)",
+        "evidence": {
+            "evidence_id": "ev_1",
+            "traceability": "metrickite",
+            "data_version": "sha256:data",
+            "content_hash": "sha256:content",
+            "evidence_complete": True,
+        },
         "compiled_sql": "SELECT 1",
         "query": {"metrics": ["receipts"]},
     }
@@ -137,6 +144,11 @@ def test_otel_span_enrichment_and_sql_toggle(monkeypatch) -> None:
     assert span.attrs["metrickite.citation"] == payload["citation"]
     assert span.attrs["metrickite.compiled_sql"] == "SELECT 1"
     assert span.attrs["metrickite.metrics"] == ["receipts"]
+    assert span.attrs["metrickite.evidence_id"] == "ev_1"
+    assert span.attrs["metrickite.traceability"] == "metrickite"
+    assert span.attrs["metrickite.data_version"] == "sha256:data"
+    assert span.attrs["metrickite.content_hash"] == "sha256:content"
+    assert span.attrs["metrickite.evidence_complete"] is True
 
     with observability.duckdb_query_span("SELECT 42", statement_type="main", catalog_version="sha256:abc"):
         pass
@@ -145,7 +157,7 @@ def test_otel_span_enrichment_and_sql_toggle(monkeypatch) -> None:
 
     # Toggle off SQL recording
     span2 = _FakeSpan("tool.query_metrics")
-    monkeypatch.setattr(observability.trace, "get_current_span", lambda: span2)
+    monkeypatch.setattr(observability.trace, "get_current_span", lambda *args, **kwargs: span2)
     monkeypatch.setenv("METRICKITE_OTEL_RECORD_SQL", "0")
     observability.enrich_tool_span("query_metrics", {"ok": False, "code": "UNKNOWN_METRIC", "compiled_sql": "SECRET"})
     assert "metrickite.compiled_sql" not in span2.attrs
@@ -155,3 +167,63 @@ def test_otel_span_enrichment_and_sql_toggle(monkeypatch) -> None:
     with observability.duckdb_query_span("SECRET SQL"):
         pass
     assert "db.statement" not in tracer.spans[1].attrs
+
+
+def test_real_mcp_evidence_attributes_and_noop_isolation(
+    model_yaml_path: Path,
+    warehouse_db: Path,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    sessions = tmp_path / "sessions"
+
+    class Recorder:
+        def __init__(self):
+            self.attributes = {}
+
+        def get_span_context(self):
+            return INVALID_SPAN_CONTEXT
+
+        def is_recording(self):
+            return True
+
+        def set_attribute(self, key, value):
+            self.attributes[key] = value
+
+        def set_status(self, status):
+            pass
+
+    recorder = Recorder()
+    monkeypatch.setattr(observability.trace, "get_current_span", lambda *args, **kwargs: recorder)
+
+    async def run():
+        async with Client(create_mcp_server(model_yaml_path, warehouse_db, sessions)) as client:
+            result = (
+                await client.call_tool("query_metrics", {
+                    "metrics": ["fulfillment_rate"], "dimensions": ["dim_store.region"],
+                    "start_date": "2026-07-01", "end_date": "2026-08-01",
+                })
+            ).data
+            assert result["ok"] is True
+            assert recorder.attributes["metrickite.evidence_id"] == result["evidence"]["evidence_id"]
+            assert recorder.attributes["metrickite.session_id"] == result["session_id"]
+            assert recorder.attributes["metrickite.frame_id"] == result["frame_id"]
+            assert recorder.attributes["metrickite.catalog_version"] == result["catalog_version"]
+            assert recorder.attributes["metrickite.data_version"] == result["evidence"]["data_version"]
+            assert recorder.attributes["metrickite.traceability"] == "metrickite"
+            assert recorder.attributes["metrickite.metrics"] == ["fulfillment_rate"]
+            assert recorder.attributes["metrickite.evidence_complete"] is True
+
+        offline = Recorder()
+        monkeypatch.setattr(observability.trace, "get_current_span", lambda *args, **kwargs: offline)
+        async with Client(create_mcp_server(sessions_dir=sessions)) as client:
+            frame = (
+                await client.call_tool("get_frame", {
+                    "session_id": result["session_id"], "frame_id": result["frame_id"],
+                })
+            ).data
+            assert frame["ok"] is True
+            assert offline.attributes["metrickite.evidence_id"] == result["evidence"]["evidence_id"]
+
+    asyncio.run(run())

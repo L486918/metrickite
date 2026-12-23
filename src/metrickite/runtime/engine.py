@@ -385,13 +385,21 @@ class AnalysisEngine:
         probe_sql = None
         limited = False
         grouped = bool(plan.dimensions) or plan.parsed_time_grain.kind != "total"
+        data_version = self._data_version()
+        span_metrics = list(plan.requested_metrics)
         snapshot = (
             self.executor.snapshot()
             if isinstance(self.executor, DuckDBExecutor)
             else nullcontext(self.executor)
         )
         with snapshot as executor:
-            with duckdb_query_span(sql, statement_type="main", catalog_version=self.catalog.version_hash):
+            with duckdb_query_span(
+                sql,
+                statement_type="main",
+                catalog_version=self.catalog.version_hash,
+                metrics=span_metrics,
+                data_version=data_version,
+            ):
                 df = executor.execute(sql, expected_columns=plan.expected_columns)
             if len(df) > plan.limit:
                 raise ExecutionError(
@@ -410,7 +418,11 @@ class AnalysisEngine:
                 probe_sql = probe.sql(dialect=self.catalog.dialect, pretty=True)
                 try:
                     with duckdb_query_span(
-                        probe_sql, statement_type="limit_probe", catalog_version=self.catalog.version_hash
+                        probe_sql,
+                        statement_type="limit_probe",
+                        catalog_version=self.catalog.version_hash,
+                        metrics=span_metrics,
+                        data_version=data_version,
                     ):
                         limited = not executor.execute(probe_sql).empty
                 except SemanticEngineError as exc:
@@ -430,6 +442,7 @@ class AnalysisEngine:
             "business_scope": scope,
             "limit_truncated": limited,
             "limit_probe_sql": probe_sql,
+            "data_version": data_version,
         }
 
     def query_metrics(
@@ -474,7 +487,6 @@ class AnalysisEngine:
                 operation="query_metrics",
                 catalog_version=self.catalog.version_hash,
                 engine_version=METRICKITE_VERSION,
-                data_version=self._data_version(),
                 **lineage,
             )
             stage = "delivery"

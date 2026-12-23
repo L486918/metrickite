@@ -72,6 +72,20 @@ def enrich_tool_span(tool_name: str, result: Any) -> None:
             metrics = [m for m in query["metrics"] if isinstance(m, str)]
             if metrics:
                 span.set_attribute("metrickite.metrics", metrics)
+    evidence = result.get("evidence")
+    if isinstance(evidence, dict):
+        evidence_id = evidence.get("evidence_id")
+        if isinstance(evidence_id, str) and evidence_id:
+            span.set_attribute("metrickite.evidence_id", evidence_id)
+        traceability = evidence.get("traceability")
+        if isinstance(traceability, str) and traceability:
+            span.set_attribute("metrickite.traceability", traceability)
+        for field in ("data_version", "content_hash"):
+            value = evidence.get(field)
+            if isinstance(value, str) and value:
+                span.set_attribute(f"metrickite.{field}", value)
+        if evidence.get("evidence_complete") is not None:
+            span.set_attribute("metrickite.evidence_complete", bool(evidence["evidence_complete"]))
     if not ok:
         code = str(result.get("code") or "TOOL_EXECUTION_FAILED")
         span.set_attribute("metrickite.error_code", code)
@@ -84,6 +98,9 @@ def duckdb_query_span(
     *,
     statement_type: str = "main",
     catalog_version: str | None = None,
+    evidence_id: str | None = None,
+    metrics: list[str] | None = None,
+    data_version: str | None = None,
 ) -> Iterator[None]:
     tracer = trace.get_tracer(_TRACER_NAME)
     with tracer.start_as_current_span("metrickite.duckdb_query") as span:
@@ -92,6 +109,12 @@ def duckdb_query_span(
             span.set_attribute("metrickite.statement_type", statement_type)
             if catalog_version:
                 span.set_attribute("metrickite.catalog_version", catalog_version)
+            if evidence_id:
+                span.set_attribute("metrickite.evidence_id", evidence_id)
+            if metrics:
+                span.set_attribute("metrickite.metrics", metrics)
+            if data_version:
+                span.set_attribute("metrickite.data_version", data_version)
             if _record_sql_enabled():
                 span.set_attribute("db.statement", sql)
         try:
