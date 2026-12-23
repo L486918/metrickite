@@ -78,7 +78,7 @@ def make_evidence(
     return {
         "evidence_id": evidence_id,
         "evidence_contract_version": EVIDENCE_CONTRACT_VERSION,
-        "traceability": "metrickite",
+        "traceability": "python_transform" if meta.get("execution_source") == "python_transform" else "metrickite",
         "content_hash": content_hash,
         "metadata_hash": metadata_hash,
         "data_version": evidence_meta["data_version"],
@@ -128,6 +128,18 @@ def metadata_payload(meta: dict[str, Any]) -> dict[str, Any]:
         "evidence_gaps": gaps,
         "evidence_complete": not gaps and bool(meta.get("evidence_verified_at_read")),
     }
+
+
+def cell_evidence_ids(meta: dict[str, Any], df: "pd.DataFrame") -> dict[str, list[str]]:
+    """Return stable lookup ids for every saved cell grouped by column."""
+    result: dict[str, list[str]] = {}
+    for column in meta.get("columns", []):
+        if column in df.columns:
+            result[column] = [
+                cell_evidence(meta, df, row, column)["cell_evidence_id"]
+                for row in range(len(df))
+            ]
+    return result
 
 
 def cell_evidence(meta: dict[str, Any], df: "pd.DataFrame", row: int, column: str) -> dict[str, Any]:

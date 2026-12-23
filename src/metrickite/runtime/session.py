@@ -126,7 +126,7 @@ class SessionStore:
         compiled_sql: str | None = None,
         parent_frame_ids: list[str] | None = None,
         summary: dict[str, Any] | None = None,
-        execution_source: Literal["semantic", "independent_sql", "analysis"] | None = None,
+        execution_source: Literal["semantic", "independent_sql", "analysis", "python_transform"] | None = None,
         business_scope: dict[str, Any] | None = None,
         data_version: str | None = None,
         engine_version: str | None = None,
@@ -217,6 +217,13 @@ class SessionStore:
             "sha256:" + hashlib.file_digest(parquet_path.open("rb"), "sha256").hexdigest()
         )
         meta["evidence_gaps"] = evidence_gaps(meta)
+        meta["evidence_complete"] = not meta["evidence_gaps"] and meta["evidence_verified_at_read"]
+        if meta.get("content_hash") is not None and not meta["evidence_verified_at_read"]:
+            raise ExecutionError(
+                code="FRAME_EVIDENCE_MISMATCH",
+                message="Saved result content no longer matches its evidence.",
+                repair_hint="Restore the matching Parquet file or rerun the query.",
+            )
         if (
             meta.get("session_id") != session_id
             or meta.get("frame_id") != frame_id

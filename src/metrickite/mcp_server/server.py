@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+
+import pandas as pd
 from typing import Any, Sequence
 
 from fastmcp import FastMCP
@@ -17,7 +19,7 @@ from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.observability import observed_tool
 from metrickite.runtime.answer_delivery import render_number_answer, render_number_table
 from metrickite.runtime.delivery import frame_payload
-from metrickite.runtime.evidence import cell_evidence, evidence_gaps
+from metrickite.runtime.evidence import cell_evidence, evidence_gaps, metadata_payload
 from metrickite.runtime.engine import (
     AnalysisEngine,
     METRICKITE_CN_NAME,
@@ -25,6 +27,7 @@ from metrickite.runtime.engine import (
     METRICKITE_VISION,
 )
 from metrickite.runtime.executor import DuckDBExecutor
+from metrickite.runtime.python_transform import AUTHORIZATION_TOKEN, execute_transform
 from metrickite.runtime.frame_reader import read_frame
 from metrickite.runtime.session import SessionStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
@@ -543,6 +546,123 @@ def create_mcp_server(
             return exc.to_dict()
         except (TypeError, ValueError):
             return {"ok": False, "code": "DELIVERY_RENDER_FAILED", "message": "Could not render number delivery."}
+
+    @tool(annotations={"destructiveHint": True})
+    def run_python_transform(
+        session_id: str,
+        inputs: list[dict[str, Any]],
+        code: str,
+        params: dict[str, Any] | None = None,
+        authorization: str = "",
+        output_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run an explicitly authorized local Python transform over complete saved frames.
+
+        Each input needs {alias, session_id, frame_id, delivery_mode="full"}. Inputs are reloaded and
+        hash-verified before execution. Code must assign a non-empty pandas DataFrame named result.
+        Authorization must be exactly local-python. Outputs are saved as python_transform evidence.
+        """
+        if authorization != AUTHORIZATION_TOKEN:
+            return {
+                "ok": False,
+                "code": "TRANSFORM_NOT_AUTHORIZED",
+                "message": "Local Python execution requires explicit authorization.",
+                "repair_hint": "Pass authorization exactly as local-python after host approval.",
+            }
+        if not inputs:
+            return {
+                "ok": False,
+                "code": "TRANSFORM_INPUT_EMPTY",
+                "message": "At least one complete saved frame is required.",
+            }
+        try:
+            store = SessionStore(state["sessions_dir"])
+            loaded: dict[str, pd.DataFrame] = {}
+            input_records: list[dict[str, Any]] = []
+            for item in inputs:
+                alias = str(item.get("alias") or "").strip()
+                frame_id = str(item.get("frame_id") or "").strip()
+                input_session = str(item.get("session_id") or session_id)
+                if not alias or not frame_id or alias in loaded:
+                    return {
+                        "ok": False,
+                        "code": "INVALID_TRANSFORM_INPUT",
+                        "message": "Each input needs a unique alias and frame_id.",
+                        "received": item,
+                    }
+                if item.get("delivery_mode") != "full":
+                    return {
+                        "ok": False,
+                        "code": "TRANSFORM_PREVIEW_REJECTED",
+                        "message": "Only delivery_mode=full may be used as transform input.",
+                        "received": {"alias": alias, "delivery_mode": item.get("delivery_mode")},
+                    }
+                df, meta = store.load_frame(input_session, frame_id, preserve_decimal=True)
+                if not meta.get("evidence_complete"):
+                    return {
+                        "ok": False,
+                        "code": "TRANSFORM_INPUT_EVIDENCE_INCOMPLETE",
+                        "message": "Transform input evidence is incomplete or unverified.",
+                        "received": {"alias": alias, "evidence": meta.get("evidence")},
+                    }
+                loaded[alias] = df
+                input_records.append({
+                    "alias": alias,
+                    "session_id": input_session,
+                    "frame_id": frame_id,
+                    "evidence_id": meta.get("evidence_id"),
+                    "content_hash": meta.get("content_hash"),
+                    "row_count": len(df),
+                    "columns": meta.get("columns"),
+                })
+            output, execution = execute_transform(
+                inputs=loaded, code=code, params=params or {},
+            )
+            output_meta = store.save_frame(
+                output_session_id or session_id,
+                output,
+                operation="python_transform",
+                catalog_version=f"python:{execution['code_hash']}",
+                compiled_sql=None,
+                execution_source="python_transform",
+                query={
+                    "transform": "python_transform",
+                    "params": params or {},
+                    "inputs": input_records,
+                },
+                business_scope={
+                    "inputs": input_records,
+                    "code_hash": execution["code_hash"],
+                    "execution_environment": execution["execution_environment"],
+                },
+                summary={
+                    "status": execution["status"],
+                    "input_count": len(input_records),
+                    "output_row_count": len(output),
+                    "output_columns": [str(column) for column in output.columns],
+                },
+                parent_frame_ids=[item["frame_id"] for item in input_records],
+                engine_version=METRICKITE_VERSION,
+            )
+            return {
+                "ok": True,
+                "session_id": output_meta["session_id"],
+                "frame_id": output_meta["frame_id"],
+                "evidence": metadata_payload(output_meta),
+                "execution": execution,
+                "inputs": input_records,
+                "row_count": len(output),
+                "columns": output_meta["columns"],
+            }
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+        except (OSError, ValueError, TypeError) as exc:
+            return {
+                "ok": False,
+                "code": "TRANSFORM_FAILED",
+                "message": str(exc),
+                "repair_hint": "Check input frames, code and params.",
+            }
 
     @tool(annotations={"readOnlyHint": True})
     def get_cell_evidence(

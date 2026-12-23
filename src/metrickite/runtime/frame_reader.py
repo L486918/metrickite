@@ -16,7 +16,7 @@ import pandas as pd
 
 from metrickite.compiler.query import FilterClause
 from metrickite.errors import StructuredQueryError
-from metrickite.runtime.evidence import metadata_payload
+from metrickite.runtime.evidence import cell_evidence_ids, metadata_payload
 from metrickite.runtime.delivery import (
     MAX_PREVIEW_ROWS, format_amount, format_citation, parse_order_by, sort_frame, validate_frame_columns,
 )
@@ -160,6 +160,7 @@ def read_frame(
         "catalog_version": meta.get("catalog_version"), "content_hash": meta["content_hash"],
         "row_count": len(saved), "matched_row_count": len(selected),
         "evidence": metadata_payload(meta),
+        "cell_evidence_ids": cell_evidence_ids(meta, saved) if len(saved) <= 1000 else None,
         "query_limit": meta["query_limit"] if "query_limit" in meta else (meta.get("query") or {}).get("limit"),
         "limit_truncated": meta.get("limit_truncated"), "frame_complete": meta.get("frame_complete"),
         "delivery_mode": delivery_mode, "offset": offset, "preview_limit": requested,

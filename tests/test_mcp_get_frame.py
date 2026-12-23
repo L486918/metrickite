@@ -127,7 +127,8 @@ def test_stable_ties_nulls_projection_and_cursor_scope(offline, tmp_path):
         async with Client(create_mcp_server(sessions_dir=offline)) as client:
             assert (await get(client, cursor=cursor, store_id=first["store_id"], **selection))["offset"] == 3
             pd.DataFrame({**data, "id": list(reversed(data["id"]))}).to_parquet(offline / "analysis/f_001.parquet")
-            assert (await get(client, cursor=cursor, **selection))["code"] == "INVALID_FRAME_CURSOR"
+            changed = await get(client, cursor=cursor, **selection)
+            assert changed["code"] == "FRAME_EVIDENCE_MISMATCH"
 
     asyncio.run(run())
 
