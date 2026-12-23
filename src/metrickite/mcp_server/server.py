@@ -15,6 +15,7 @@ from metrickite.mcp_server import acceptance, discovery, inspection
 from metrickite.mcp_server.sop import render_analyst_sop
 from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.observability import observed_tool
+from metrickite.runtime.answer_delivery import render_number_answer, render_number_table
 from metrickite.runtime.delivery import frame_payload
 from metrickite.runtime.evidence import cell_evidence, evidence_gaps
 from metrickite.runtime.engine import (
@@ -520,6 +521,28 @@ def create_mcp_server(
                 "code": "FRAME_READ_FAILED",
                 "message": "Could not read the saved frame and its metadata.",
             }
+
+    @tool()
+    def render_number_delivery(
+        numbers: list[dict[str, Any]],
+        template: str,
+        mode: str = "normal",
+        output_format: str = "text",
+    ) -> dict[str, Any]:
+        """Render a structured number manifest as text or table with adjacent source warnings."""
+        try:
+            if output_format not in {"text", "table"}:
+                return {
+                    "ok": False,
+                    "code": "INVALID_OUTPUT_FORMAT",
+                    "message": "Use text or table output format.",
+                }
+            renderer = render_number_answer if output_format == "text" else render_number_table
+            return renderer(numbers, template=template, mode=mode)
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "DELIVERY_RENDER_FAILED", "message": "Could not render number delivery."}
 
     @tool(annotations={"readOnlyHint": True})
     def get_cell_evidence(

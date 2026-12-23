@@ -49,6 +49,7 @@ def test_mcp_closed_loop_investigation(
                 "inspect_session",
                 "get_frame",
                 "get_cell_evidence",
+                "render_number_delivery",
             }
 
             # 1b. Verify built-in SOP prompt and catalog/capabilities resources
