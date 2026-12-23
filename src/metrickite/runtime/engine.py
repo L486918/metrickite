@@ -24,6 +24,7 @@ from metrickite.compiler.query import (
 from metrickite.compiler.sql_builder import SqlBuilder
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError, suggest_candidates
 from metrickite.runtime.delivery import MAX_PREVIEW_ROWS, frame_payload, parse_order_by
+from metrickite.runtime.evidence import UNKNOWN_DATA_VERSION, data_version
 from metrickite.runtime.executor import DuckDBExecutor, QueryExecutor
 from metrickite.runtime.session import SessionStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
@@ -468,7 +469,13 @@ class AnalysisEngine:
             stage = "frame_persistence"
             sid = self.session_store.ensure_session(session_id)
             meta = self.session_store.save_frame(
-                sid, df, operation="query_metrics", catalog_version=self.catalog.version_hash, **lineage
+                sid,
+                df,
+                operation="query_metrics",
+                catalog_version=self.catalog.version_hash,
+                engine_version=METRICKITE_VERSION,
+                data_version=self._data_version(),
+                **lineage,
             )
             stage = "delivery"
             return frame_payload(df, meta, max_rows=MAX_PREVIEW_ROWS)
@@ -509,6 +516,15 @@ class AnalysisEngine:
             ),
             "parent_frame_ids": [current["frame_id"], baseline["frame_id"]],
         }
+
+    def _data_version(self) -> str:
+        source = getattr(self.executor, "versioned_source_path", None)
+        if source is None:
+            return UNKNOWN_DATA_VERSION
+        try:
+            return data_version(source)
+        except (OSError, ValueError):
+            return UNKNOWN_DATA_VERSION
 
     def compare_periods(
         self,

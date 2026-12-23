@@ -16,8 +16,8 @@ from sqlglot.errors import SqlglotError
 
 from metrickite.audit import AuditRequest, BusinessScope, _status, audit_model
 from metrickite.errors import SemanticEngineError, SemanticValidationError
-from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.runtime.engine import AnalysisEngine
+from metrickite.runtime.evidence import data_version
 from metrickite.runtime.executor import DuckDBExecutor, to_json_scalar
 from metrickite.runtime.session import SessionStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
@@ -74,31 +74,6 @@ def _load_baseline(baseline: str | Path | dict) -> tuple[_Baseline, str]:
             "INVALID_BASELINE", str(exc),
             repair_hint="Supply an independent_sql JSON export with both versions and complete cases.",
         ) from exc
-
-
-def _digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def data_version(db: str | Path) -> str:
-    """Fingerprint a closed DuckDB file or the same local files as the inventory."""
-    path = Path(db)
-    if path.is_dir():
-        files = [
-            (p.relative_to(path).as_posix(), _digest(p))
-            for p in sorted(path.rglob("*"))
-            if p.is_file() and p.suffix.lower() in _SUPPORTED_FILE_SUFFIXES
-        ]
-        if not files:
-            raise ValueError("No data files to version.")
-        return "sha256:" + hashlib.sha256(json.dumps(files).encode()).hexdigest()
-    if path.suffix.lower() in {".duckdb", ".db"} and Path(f"{path}.wal").exists():
-        raise ValueError("Use a checkpointed DuckDB snapshot without a WAL.")
-    return "sha256:" + _digest(path)
 
 
 def _number(value: Any) -> Decimal | None:

@@ -17,6 +17,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from metrickite.errors import ExecutionError
+from metrickite.runtime.evidence import (
+    UNKNOWN_DATA_VERSION,
+    data_version as source_data_version,
+    evidence_gaps,
+    make_evidence,
+)
 from metrickite.runtime.executor import to_json_scalar
 
 
@@ -122,6 +128,8 @@ class SessionStore:
         summary: dict[str, Any] | None = None,
         execution_source: Literal["semantic", "independent_sql", "analysis"] | None = None,
         business_scope: dict[str, Any] | None = None,
+        data_version: str | None = None,
+        engine_version: str | None = None,
         limit_truncated: bool | None = None,
         limit_probe_sql: str | None = None,
     ) -> dict[str, Any]:
@@ -131,6 +139,8 @@ class SessionStore:
             parquet_path = s_dir / f"{frame_id}.parquet"
             table = pa.Table.from_pandas(df, preserve_index=False)
             pq.write_table(table, parquet_path)
+            with parquet_path.open("rb") as stream:
+                content_hash = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
             meta: dict[str, Any] = {
                 "frame_id": frame_id,
@@ -151,7 +161,18 @@ class SessionStore:
                 "row_count": int(len(df)),
                 "parquet_path": str(parquet_path),
                 "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "content_hash": content_hash,
+                "data_version": data_version or UNKNOWN_DATA_VERSION,
+                "engine_version": engine_version,
             }
+            meta.update(make_evidence(
+                store_id=self.store_id,
+                session_id=sid,
+                frame_id=frame_id,
+                content_hash=content_hash,
+                meta=meta,
+            ))
+            meta["evidence_verified_at_read"] = True
             pending.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return meta
 
@@ -191,16 +212,23 @@ class SessionStore:
         if not isinstance(meta, dict):
             raise ExecutionError("FRAME_METADATA_MISMATCH", "Invalid stored frame metadata.")
         with parquet_path.open("rb") as stream:
-            if include_content_hash:
-                meta["content_hash"] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-                stream.seek(0)
             df = pq.read_table(stream).to_pandas(integer_object_nulls=True)
+        meta["evidence_verified_at_read"] = meta.get("content_hash") == (
+            "sha256:" + hashlib.file_digest(parquet_path.open("rb"), "sha256").hexdigest()
+        )
+        meta["evidence_gaps"] = evidence_gaps(meta)
         if (
             meta.get("session_id") != session_id
             or meta.get("frame_id") != frame_id
             or meta.get("row_count") != len(df)
             or meta.get("columns") != list(df.columns)
         ):
+            if meta.get("content_hash") is not None and not meta["evidence_verified_at_read"]:
+                raise ExecutionError(
+                    code="FRAME_EVIDENCE_MISMATCH",
+                    message="Saved result content no longer matches its evidence.",
+                    repair_hint="Restore the matching Parquet file or rerun the query.",
+                )
             raise ExecutionError(
                 code="FRAME_METADATA_MISMATCH",
                 message="Stored frame does not match its session metadata.",

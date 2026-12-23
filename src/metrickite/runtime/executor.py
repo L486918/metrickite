@@ -87,15 +87,29 @@ class DuckDBExecutor:
     """Strict read-only DuckDB executor supporting database files and direct Parquet/CSV files."""
 
     def __init__(
-        self, db_path: Path | str | None = None, *, reject_nonfinite: bool = False,
+        self,
+        db_path: Path | str | None = None,
+        *,
+        reject_nonfinite: bool = False,
+        source_path: Path | str | None = None,
     ) -> None:
         self.db_path = db_path
+        self.source_path = source_path
         self.reject_nonfinite = reject_nonfinite
         self._connection: duckdb.DuckDBPyConnection | None = None
 
     @property
     def dialect(self) -> str:
         return "duckdb"
+
+    @property
+    def versioned_source_path(self) -> Path | str | None:
+        """Return a versionable source even when queries run through a temporary connection."""
+        if self.source_path is not None:
+            return self.source_path
+        if self.db_path is None or str(self.db_path).strip() == ":memory:":
+            return None
+        return self.db_path
 
     @contextmanager
     def _connect(self) -> Iterator[duckdb.DuckDBPyConnection]:

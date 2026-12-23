@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from metrickite.compiler.query import OrderClause
 from metrickite.errors import StructuredQueryError
+from metrickite.runtime.evidence import metadata_payload
 from metrickite.runtime.executor import df_to_json_records
 
 
@@ -124,6 +125,7 @@ def frame_payload(
         "compiled_sql": meta.get("compiled_sql"),
         "parent_frame_ids": meta.get("parent_frame_ids", []),
         "summary": meta.get("summary", {}),
+        "evidence": metadata_payload(meta),
         "columns": meta["columns"],
         "row_count": len(df),
         "returned_row_count": len(rows),

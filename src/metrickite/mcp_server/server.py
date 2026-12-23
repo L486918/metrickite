@@ -16,6 +16,7 @@ from metrickite.mcp_server.sop import render_analyst_sop
 from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.observability import observed_tool
 from metrickite.runtime.delivery import frame_payload
+from metrickite.runtime.evidence import evidence_gaps
 from metrickite.runtime.engine import (
     AnalysisEngine,
     METRICKITE_CN_NAME,
@@ -116,7 +117,7 @@ def create_mcp_server(
         files = isinstance(target_db, Path) and (
             target_db.is_dir() or target_db.suffix.lower() in _SUPPORTED_FILE_SUFFIXES
         )
-        executor = DuckDBExecutor(None if files else target_db)
+        executor = DuckDBExecutor(None if files else target_db, source_path=target_db if files else None)
         store = SessionStore(target_sessions)
         activated = {
             "catalog": loaded_catalog,
@@ -449,6 +450,9 @@ def create_mcp_server(
                             "operation": f["operation"],
                             "catalog_version": f["catalog_version"],
                             "execution_source": f.get("execution_source", "unknown"),
+                            "evidence_id": f.get("evidence_id"),
+                            "data_version": f.get("data_version", "unknown"),
+                            "evidence_complete": not evidence_gaps(f),
                             "frame_complete": f.get("frame_complete"),
                             "limit_truncated": f.get("limit_truncated"),
                             "row_count": f["row_count"],
