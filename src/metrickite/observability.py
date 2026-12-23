@@ -34,7 +34,6 @@ _SCALAR_FIELDS = (
     "failure_stage",
 )
 
-
 def _record_sql_enabled() -> bool:
     return os.getenv("METRICKITE_OTEL_RECORD_SQL", "1") != "0"
 
@@ -72,6 +71,11 @@ def enrich_tool_span(tool_name: str, result: Any) -> None:
             metrics = [m for m in query["metrics"] if isinstance(m, str)]
             if metrics:
                 span.set_attribute("metrickite.metrics", metrics)
+    evidence_ids = result.get("evidence_ids")
+    if isinstance(evidence_ids, list):
+        values = [value for value in evidence_ids if isinstance(value, str) and value]
+        if values:
+            span.set_attribute("metrickite.evidence_ids", values)
     evidence = result.get("evidence")
     if isinstance(evidence, dict):
         evidence_id = evidence.get("evidence_id")
@@ -86,6 +90,26 @@ def enrich_tool_span(tool_name: str, result: Any) -> None:
                 span.set_attribute(f"metrickite.{field}", value)
         if evidence.get("evidence_complete") is not None:
             span.set_attribute("metrickite.evidence_complete", bool(evidence["evidence_complete"]))
+    review = result.get("delivery_review")
+    if isinstance(review, dict):
+        answer_id = review.get("answer_id")
+        if isinstance(answer_id, str) and answer_id:
+            span.set_attribute("metrickite.answer_id", answer_id)
+        answer_hash = review.get("answer_hash")
+        if isinstance(answer_hash, str) and answer_hash:
+            span.set_attribute("metrickite.answer_hash", answer_hash)
+        langfuse_attributes = review.get("langfuse_attributes")
+        if isinstance(langfuse_attributes, dict):
+            for key in (
+                "metrickite.has_llm_numbers", "metrickite.warnings_complete",
+                "metrickite.delivery_verified",
+            ):
+                if key in langfuse_attributes and isinstance(langfuse_attributes[key], bool):
+                    span.set_attribute(key, langfuse_attributes[key])
+        gaps = result.get("delivery_gaps")
+        if gaps:
+            span.set_attribute("metrickite.delivery_gap_count", len(gaps))
+            span.set_attribute("metrickite.delivery_gaps", gaps)
     if not ok:
         code = str(result.get("code") or "TOOL_EXECUTION_FAILED")
         span.set_attribute("metrickite.error_code", code)

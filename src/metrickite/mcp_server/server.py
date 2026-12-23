@@ -541,7 +541,12 @@ def create_mcp_server(
                     "message": "Use text or table output format.",
                 }
             renderer = render_number_answer if output_format == "text" else render_number_table
-            return renderer(numbers, template=template, mode=mode)
+            return renderer(
+                numbers,
+                template=template,
+                mode=mode,
+                store=SessionStore(state["sessions_dir"], create=False),
+            )
         except SemanticEngineError as exc:
             return exc.to_dict()
         except (TypeError, ValueError):

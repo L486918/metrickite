@@ -60,6 +60,7 @@ def test_table_and_text_share_manifest():
 
 def test_mcp_render_number_delivery():
     import asyncio
+    import pandas as pd
     from pathlib import Path
     import tempfile
 
@@ -88,5 +89,94 @@ def test_mcp_render_number_delivery():
                     "mode": "strict",
                 })).data
                 assert strict["ok"] is False and strict["code"] == "UNVERIFIED_NUMBER_FORBIDDEN"
+
+    asyncio.run(run())
+
+
+def test_real_delivery_binding_review_and_span_attributes(tmp_path):
+    import asyncio
+    import pandas as pd
+
+    from fastmcp import Client
+    from opentelemetry.trace import INVALID_SPAN_CONTEXT
+
+    from metrickite import observability
+    from metrickite.mcp_server.server import create_mcp_server
+    from metrickite.runtime.evidence import cell_evidence
+    from metrickite.runtime.session import SessionStore
+
+    class Recorder:
+        def __init__(self):
+            self.attributes = {}
+
+        def get_span_context(self):
+            return INVALID_SPAN_CONTEXT
+
+        def is_recording(self):
+            return True
+
+        def set_attribute(self, key, value):
+            self.attributes[key] = value
+
+        def set_status(self, status):
+            pass
+
+    root = tmp_path / "sessions"
+    frame = SessionStore(root).save_frame(
+        "analysis",
+        pd.DataFrame({"amount": [12.5]}),
+        operation="query_metrics",
+        catalog_version="cat_1",
+        limit_truncated=False,
+    )
+
+    store = SessionStore(root)
+    df, meta = store.load_frame("analysis", frame["frame_id"], preserve_decimal=True)
+    cell_id = cell_evidence(meta, df, 0, "amount")["cell_evidence_id"]
+
+    async def run():
+        async with Client(create_mcp_server(sessions_dir=root)) as client:
+            good = (await client.call_tool("render_number_delivery", {
+                "numbers": [{
+                    "token": "{n}", "raw_value": "12.50", "display_value": "12.50",
+                    "source": "metrickite", "evidence_id": cell_id,
+                    "session_id": "analysis", "frame_id": frame["frame_id"],
+                    "row_coordinate": 0, "column": "amount",
+                }],
+                "template": "金额是 {n}",
+                "mode": "normal",
+            })).data
+            assert good["ok"] is True
+            assert good["numbers"][0]["evidence_binding"] == "verified"
+            assert good["delivery_checks"]["delivery_verified"] is True
+            assert good["delivery_gaps"] == []
+            assert good["delivery_review"]["langfuse_attributes"]["metrickite.delivery_verified"] is True
+
+            bad = (await client.call_tool("render_number_delivery", {
+                "numbers": [{
+                    "token": "{n}", "raw_value": "99", "display_value": "99",
+                    "source": "metrickite", "evidence_id": "ev_wrong",
+                    "session_id": "analysis", "frame_id": frame["frame_id"],
+                    "row_coordinate": 0, "column": "amount",
+                }],
+                "template": "金额是 {n}",
+                "mode": "normal",
+            })).data
+            assert bad["numbers"][0]["source"] == "llm"
+            assert bad["numbers"][0]["warning"] == LLM_WARNING
+            assert bad["delivery_checks"]["delivery_verified"] is False
+            assert bad["delivery_checks"]["source_gaps_complete"] is False
+            assert bad["numbers"][0]["source_gap"]["kind"] == "evidence_mismatch"
+            assert bad["delivery_review"]["langfuse_attributes"]["metrickite.has_llm_numbers"] is True
+
+            missing = (await client.call_tool("render_number_delivery", {
+                "numbers": [{"token": "{n}", "raw_value": "3", "source": "llm"}],
+                "template": "值 3",
+                "mode": "normal",
+            })).data
+            assert missing["text"] == "值 3"
+            assert missing["delivery_gaps"][0]["kind"] == "missing_adjacent_warning"
+            assert missing["delivery_checks"]["warnings_complete"] is False
+            assert missing["delivery_review"]["langfuse_attributes"]["metrickite.warnings_complete"] is False
 
     asyncio.run(run())
