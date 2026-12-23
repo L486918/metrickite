@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import date, datetime
@@ -23,8 +22,6 @@ from metrickite.modeling.profiler import _discover_sources
 from metrickite.runtime.engine import AnalysisEngine
 from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.session import SessionStore
-from metrickite.tracing.queries import QueryLog
-from metrickite.tracing.frames import FrameLog
 from metrickite.semantic.catalog import CompiledMetric, CompiledSemanticCatalog
 
 
@@ -119,7 +116,6 @@ def _status(checks: list[_Check]) -> str:
 
 def _inventory(
     catalog: CompiledSemanticCatalog, db: str | Path | None, *, verify_snapshot: bool = False,
-    queries: QueryLog | None = None,
 ) -> tuple[_Check, dict[str, dict]]:
     """Match physical identities, not scaffold-generated logical names."""
     sources = {ds.name: ds.source for ds in catalog.datasets.values()}
@@ -133,16 +129,13 @@ def _inventory(
     if db is None or not str(db).strip():
         return unavailable("NO_DATASOURCE")
     try:
-        kind, conn, specs, constraints = _discover_sources(
-            Path(db), schemas=None, execute=queries.inventory if queries else None,
-        )
+        kind, conn, specs, constraints = _discover_sources(Path(db), schemas=None)
         try:
-            execute = conn.execute if queries is None else partial(queries.inventory, conn)
-            database = execute("SELECT current_database()").fetchone()[0]
+            database = conn.execute("SELECT current_database()").fetchone()[0]
             # A view can read files or other state not covered by the DB digest.
             views = set()
             if verify_snapshot and kind == "duckdb":
-                views = set(execute(
+                views = set(conn.execute(
                     "SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal"
                 ).fetchall())
         finally:
@@ -471,7 +464,6 @@ def audit_model(
     db: str | Path | None = None,
     baseline: str | Path | dict | None = None,
     sessions_dir: str | Path = ".metrickite/sessions",
-    queries: QueryLog | None = None, frames: FrameLog | None = None,
 ) -> dict[str, Any]:
     """Check only declared scopes. A completed audit does not imply acceptance.
 
@@ -479,10 +471,7 @@ def audit_model(
     With one, compare fresh semantic frames for the exact plans checked here.
     """
     request = _request(scope)
-    if queries:
-        queries.auditing = True
-        queries.catalog_version = catalog.version_hash
-    inventory, constraints = _inventory(catalog, db, verify_snapshot=baseline is not None, queries=queries)
+    inventory, constraints = _inventory(catalog, db, verify_snapshot=baseline is not None)
     definitions = {s.name: _dependencies(catalog, s.metrics) for s in request.scopes}
     affected = defaultdict(list)
     for name, metrics in definitions.items():
@@ -496,7 +485,7 @@ def audit_model(
         findings=findings,
     )
     with TemporaryDirectory(prefix="metrickite_audit_") as tmp:
-        engine = AnalysisEngine(catalog, DuckDBExecutor(None), SessionStore(tmp), queries=queries)
+        engine = AnalysisEngine(catalog, DuckDBExecutor(None), SessionStore(tmp))
         scopes = [
             _audit_scope(engine, s, definitions[s.name], inventory, findings) for s in request.scopes
         ]
@@ -512,7 +501,7 @@ def audit_model(
 
         version, comparisons = reconcile_scopes(
             catalog, request, scopes, db=db, baseline=baseline, sessions_dir=sessions_dir,
-            inventory=inventory["evidence"], queries=queries, frames=frames,
+            inventory=inventory["evidence"],
         )
     for item, comparison in zip(scopes, comparisons, strict=True):
         state = comparison.pop("status")

@@ -69,6 +69,25 @@ def sort_frame(df: pd.DataFrame, order: list[OrderClause]) -> pd.DataFrame:
     return df
 
 
+def format_citation(
+    *,
+    session_id: str,
+    frame_id: str,
+    catalog_version: str | None,
+    returned_rows: int,
+    total_rows: int,
+    preview_truncated: bool,
+    limit_truncated: bool | None,
+) -> str:
+    lim = "unknown" if limit_truncated is None else str(limit_truncated).lower()
+    return (
+        f"session={session_id} / frame={frame_id}"
+        f" | catalog={catalog_version or 'unknown'}"
+        f" | rows={returned_rows}/{total_rows}"
+        f" (preview_truncated={str(bool(preview_truncated)).lower()}, limit_truncated={lim})"
+    )
+
+
 def frame_payload(
     df: pd.DataFrame,
     meta: dict[str, Any],
@@ -116,6 +135,15 @@ def frame_payload(
         "limit_truncated": meta.get("limit_truncated"),
         "frame_complete": meta.get("frame_complete"),
         "result_complete": False if truncated else meta.get("frame_complete"),
+        "citation": format_citation(
+            session_id=meta["session_id"],
+            frame_id=meta["frame_id"],
+            catalog_version=meta.get("catalog_version"),
+            returned_rows=len(rows),
+            total_rows=len(df),
+            preview_truncated=truncated,
+            limit_truncated=meta.get("limit_truncated"),
+        ),
         "presentation": {
             "order_by": [clause.model_dump() for clause in order],
             "amount_columns": amounts,

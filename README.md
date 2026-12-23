@@ -77,20 +77,19 @@ metrickite mcp-config --model /path/to/model.yaml --db :memory:
 
 > **提示**：在 macOS 桌面客户端中，若 GUI 环境未继承终端 `PATH` 导致找不到 `metrickite-mcp` 或 `uv`，请运行 `which metrickite-mcp` / `which uv` 并填入绝对路径。
 
-## 通过 MCP 记录分析任务
+## 离线口径复核与可选 OpenTelemetry 埋点
 
-`metrickite-mcp` 和 `metrickite serve` 使用 `.metrickite/traces/traces.sqlite3` 保存任务、Span 和事件。可通过 `--traces-dir` 或 `METRICKITE_TRACES_DIR` 指定独立目录。切换模型或 Session 目录不会切换追溯库。当前适合单用户本地运行，问题和元数据以原文写入，请勿将同一个目录共享给不受信任的客户端。
+MetricKite 不在插件内自建 Tracing 数据库或 Web UI；会话级对话与工具调用轨迹直接由宿主侧的 Langfuse / 可观测平台采集，MetricKite 专注保存确定性的领域证据（Parquet 结果帧 + 冻结 SQL + 指标口径）：
 
-1. 调用 `start_trace(question="各品牌的销售额？", turn_id="1")`，保存返回的 `trace_id`。也可以传入 32 位非全零十六进制 ID。用相同 ID 和创建参数重试时返回已有任务。
-2. 需要用户澄清时调用 `start_trace(trace_id=tid, action="wait")`。收到回复后调用 `start_trace(trace_id=tid, action="resume", turn_id="2")`。
-3. 调用 `finish_trace(trace_id=tid, status="completed")` 结束任务。另有 `failed`、`cancelled` 和 `interrupted` 三种状态。其中只有 `interrupted` 允许恢复。
-4. 在同一追溯库调用 `inspect_trace(trace_id=tid)` 获取摘要，或传入 `view="timeline"` 查看事件。未采集最终回答时，已完成任务的 `capture_completeness` 仍为 `partial`。
+- **`inspect_session(session_id, frame_id)` 离线复核**：即使原模型和数据库已下线（或处于待机模式），也能读取 `.meta.json` 返回当时冻结的 `compiled_sql`、`business_scope`（指标定义、公式、依赖、过滤与时间口径）、`catalog_version` 与截断标志（`frame_complete` / `limit_truncated`）。
+- **结论末尾数据凭证**：内置 SOP 与 `metrickite-analyze` Skill 约定正式结论末尾附带 `session_id`、`frame_id`、指标、`catalog_version` 与截断标记，方便分析师和工程师在 Langfuse 或本地离线核查。
+- **零依赖 OTel 埋点**：`src/metrickite/observability.py` 复用 FastMCP 自带的 `opentelemetry-api`（未配置 SDK 时为 No-Op）。配置 OTel/Langfuse 导出器后，会自动在工具 Span 上附加 `metrickite.*` 属性并记录 `metrickite.duckdb_query` 子 Span（含 `compiled_sql` 与 `db.statement`；设为 `METRICKITE_OTEL_RECORD_SQL=0` 可关闭 SQL 文本上报）。
 
 ## 通过 MCP 读取已保存的结果
 
 `get_frame` 从当前 `--sessions-dir` 或 `METRICKITE_SESSIONS_DIR` 读取 Parquet。即使原模型和数据库离线，也能用 `session_id` 和 `frame_id` 读取。切换工作空间后可传回上次返回的 `store_id`，目录不一致时工具会拒绝读取。
 
-- 默认预览 50 行。传入 `delivery_mode="full"` 请求整帧，或用 `delivery_mode="page", page_size=100` 分页。每次最多 1,000 行，结果的紧凑 JSON 上限为 1 MiB。若单行超出预算，请减少投影列。
+- 默认预览 50 行。传入 `delivery_mode="full"` 请求整帧，用 `delivery_mode="page", page_size=100` 分页，或用 `delivery_mode="export"` 将筛选结果导出为当前 Session 目录下的受控本地 CSV（`exports/<frame_id>_<hash8>.csv`）。每次 JSON 返回最多 1,000 行，紧凑 JSON 上限为 1 MiB。若单行超出预算，请减少投影列。
 - 有 `next_cursor` 时将它传给下一次请求的 `cursor`，保持筛选、排序、投影和格式不变。文件或条件变化会使旧游标失效。排序键完全相同的行按原始存储顺序返回。
 - `format="raw"` 用字符串保留 Decimal 精度和末尾零。`format="display"` 默认将浮点和 Decimal 列按千分位、两位小数展示，也可用 `amount_columns` 指定金额列。筛选和排序均使用原值。
 

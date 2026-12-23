@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 import math
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 
 import duckdb
 import sqlglot
@@ -328,19 +327,18 @@ def _extract_sql_join_hints(sql_dir: Path) -> _JoinHints:
 
 
 def _discover_sources(
-    path: Path, schemas: Sequence[str] | None, *, execute: Callable | None = None,
+    path: Path, schemas: Sequence[str] | None
 ) -> tuple[str, duckdb.DuckDBPyConnection, list[_TableSpec], dict[str, dict[str, Any]]]:
     """Open DuckDB connection and collect table specs plus declared DuckDB constraints."""
     schema_filter = {s.strip() for s in schemas if s.strip()} if schemas else None
 
     if path.is_file() and path.suffix.lower() in {".duckdb", ".db"}:
         conn = duckdb.connect(str(path), read_only=True)
-        run = conn.execute if execute is None else partial(execute, conn)
         raw_objs: list[tuple[str, str]] = []
-        tbl_rows = run(
+        tbl_rows = conn.execute(
             "SELECT schema_name, table_name FROM duckdb_tables() WHERE NOT internal ORDER BY 1, 2"
         ).fetchall()
-        view_rows = run(
+        view_rows = conn.execute(
             "SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal ORDER BY 1, 2"
         ).fetchall()
         for schema_name, obj_name in [*tbl_rows, *view_rows]:
@@ -388,7 +386,7 @@ def _discover_sources(
             for s in specs
         }
         try:
-            c_rows = run(
+            c_rows = conn.execute(
                 "SELECT schema_name, table_name, constraint_type, constraint_text, constraint_column_names "
                 "FROM duckdb_constraints()"
             ).fetchall()

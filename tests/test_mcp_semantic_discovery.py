@@ -100,7 +100,7 @@ def test_tool_contract_and_standby_profile(standby, tmp_path, capsys):
                     assert props["sample_limit"]["default"] == 1000
                 else:
                     assert set(schema["required"]) == set(check)
-                    assert set(props) == set(check) | {"schemas", "trace_context"}
+                    assert set(props) == set(check) | {"schemas"}
                     for key in ("from_columns", "to_columns"):
                         assert props[key]["type"] == "array" and props[key]["items"]["type"] == "string"
 

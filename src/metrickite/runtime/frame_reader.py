@@ -17,7 +17,7 @@ import pandas as pd
 from metrickite.compiler.query import FilterClause
 from metrickite.errors import StructuredQueryError
 from metrickite.runtime.delivery import (
-    MAX_PREVIEW_ROWS, format_amount, parse_order_by, sort_frame, validate_frame_columns,
+    MAX_PREVIEW_ROWS, format_amount, format_citation, parse_order_by, sort_frame, validate_frame_columns,
 )
 from metrickite.runtime.executor import to_json_scalar
 from metrickite.runtime.session import SessionStore
@@ -171,26 +171,70 @@ def read_frame(
         return meta.get("frame_complete")
 
     if delivery_mode == "export":
-        from metrickite.tracing.artifacts import check
-        check(store.policy)
         if cursor or page_size is not None:
             raise StructuredQueryError("INVALID_EXPORT", "Export applies to the entire selection.")
-        result.update(returned_row_count=len(selected), preview_limit=None, selection_complete=True,
-                      preview_truncated=False, result_complete=completeness(len(selected)), next_cursor=None)
-        if len(_encode({**result, **(response_fields or {}), "artifact_id": "f" * 32})) > MAX_RESPONSE_BYTES:
-            raise StructuredQueryError("FRAME_RESPONSE_TOO_LARGE", "Export metadata exceeds the response budget.")
+        session_dir = store._session_dir(session_id)
+        if not session_dir.is_dir():
+            raise StructuredQueryError("SESSION_NOT_FOUND", "Session unavailable in this session store.")
+        exports_dir = session_dir / "exports"
+        if exports_dir.is_symlink():
+            raise StructuredQueryError("EXPORT_FAILED", "Export directory must not be a symbolic link.")
+        exports_dir.mkdir(mode=0o700, exist_ok=True)
+        hash8 = hashlib.sha256(scope).hexdigest()[:8]
+        filename = f"{frame_id}_{hash8}.csv"
+        target = exports_dir / filename
+        if target.is_symlink():
+            raise StructuredQueryError("EXPORT_FAILED", "Export file must not be a symbolic link.")
+        result.update(
+            returned_row_count=len(selected),
+            preview_limit=None,
+            selection_complete=True,
+            preview_truncated=False,
+            result_complete=completeness(len(selected)),
+            next_cursor=None,
+            export_file=f"exports/{filename}",
+            citation=format_citation(
+                session_id=session_id,
+                frame_id=frame_id,
+                catalog_version=meta.get("catalog_version"),
+                returned_rows=len(selected),
+                total_rows=len(saved),
+                preview_truncated=False,
+                limit_truncated=meta.get("limit_truncated"),
+            ),
+        )
         output = io.StringIO(newline="")
         writer = csv.writer(output)
         writer.writerow(fields)
         for values in selected[fields].itertuples(index=False, name=None):
             writer.writerow([_cell(v, f, amounts) for f, v in zip(fields, values)])
-        return {**result, "_csv": output.getvalue().encode()}
+        csv_bytes = output.getvalue().encode("utf-8")
+        digest = hashlib.sha256(csv_bytes).hexdigest()
+        tmp = exports_dir / f".{filename}.{digest[:8]}.tmp"
+        try:
+            tmp.write_bytes(csv_bytes)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        extra: dict[str, Any] = {
+            "sha256": digest,
+            "size_bytes": len(csv_bytes),
+            "export_path": str(target.resolve()),
+        }
+        if len(_encode({**result, **extra, **(response_fields or {})})) > MAX_RESPONSE_BYTES:
+            raise StructuredQueryError("FRAME_RESPONSE_TOO_LARGE", "Export metadata exceeds the response budget.")
+        return {**result, **extra}
 
     # Reserve the largest possible footer so a full page, including the
     # continuation cursor, fits the response budget even with multibyte text.
     footer = {
         "returned_row_count": limit, "preview_truncated": False, "truncated": False,
         "result_complete": False, "selection_complete": False, "next_cursor": _cursor(scope, len(selected)),
+        "citation": format_citation(
+            session_id=session_id, frame_id=frame_id, catalog_version=meta.get("catalog_version"),
+            returned_rows=limit, total_rows=len(saved), preview_truncated=False,
+            limit_truncated=meta.get("limit_truncated"),
+        ),
     }
     remaining = MAX_RESPONSE_BYTES - len(_encode({**result, **footer, **(response_fields or {}), "rows": []}))
     rows = []
@@ -215,4 +259,9 @@ def read_frame(
         "result_complete": completeness(len(rows)),
         "selection_complete": not truncated,
         "next_cursor": _cursor(scope, end) if end < len(selected) else None,
+        "citation": format_citation(
+            session_id=session_id, frame_id=frame_id, catalog_version=meta.get("catalog_version"),
+            returned_rows=len(rows), total_rows=len(saved), preview_truncated=truncated,
+            limit_truncated=meta.get("limit_truncated"),
+        ),
     }

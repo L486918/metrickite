@@ -222,3 +222,36 @@ def test_get_frame_does_not_create_stores_or_follow_links(offline, tmp_path):
             assert (await get(client))["code"] == "FRAME_NOT_FOUND"
 
     asyncio.run(run())
+
+
+def test_get_frame_local_csv_export(offline):
+    import hashlib
+    from pathlib import Path
+
+    save(offline, {"account": [1, 2, 3], "amount": [Decimal("10.50"), Decimal("20.00"), Decimal("30.25")]})
+
+    async def run():
+        async with Client(create_mcp_server(sessions_dir=offline)) as client:
+            exported = await get(
+                client,
+                delivery_mode="export",
+                filters=[{"field": "amount", "op": ">=", "value": "20.00"}],
+                order_by=[{"field": "account", "direction": "desc"}],
+            )
+            assert exported["ok"] is True
+            assert exported["returned_row_count"] == 2
+            assert exported["matched_row_count"] == 2
+            assert exported["row_count"] == 3
+            assert exported["selection_complete"] is True
+            assert exported["result_complete"] is False
+            assert exported["export_file"].startswith("exports/f_001_")
+            assert exported["export_file"].endswith(".csv")
+            csv_path = Path(exported["export_path"])
+            assert csv_path.is_file()
+            raw_bytes = csv_path.read_bytes()
+            assert exported["sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+            assert exported["size_bytes"] == len(raw_bytes)
+            assert raw_bytes.decode("utf-8").splitlines() == ["account,amount", "3,30.25", "2,20.00"]
+            assert (await get(client, delivery_mode="export", page_size=10))["code"] == "INVALID_EXPORT"
+
+    asyncio.run(run())

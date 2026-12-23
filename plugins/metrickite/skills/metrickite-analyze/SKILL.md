@@ -38,7 +38,8 @@ description: >
    - 严禁心算差值、环比或贡献占比；所有数字必须直接引用工具返回字段。
    - 当工具返回 `ok: false` 时，读取 `code`、`candidates` 和 `repair_hint`。在保持口径的前提下修正参数，按已确认的角色填写 `explicit_paths`。涉及指标、渠道、日期或粒度选择时，先解释影响并确认，禁止擅自合并渠道、删根或切换时间范围。
 
-4. **追溯分析结论（Trace）：附带 `frame_id`、冷恢复审计与认识论边界声明**
-   - **Step 4 — 血缘回溯 (`inspect_session`)**：汇报结论前核查本次 `session_id` 固化的所有 `frame_id` 及对应编译 SQL。
-   - 每条核心数值结论均需标注来源 `frame_id`（以及必要时的 `catalog_version`）。
+4. **追溯分析结论（Trace）：结论附带数据凭证、离线查口径与认识论边界声明**
+   - **Step 4 — 血缘回溯 (`inspect_session`)**：汇报结论前核查本次 `session_id` 固化的 `frame_id` 及对应编译 SQL 与指标定义（`business_scope`）。即使原模型和数据库离线，也可调用 `inspect_session(session_id, frame_id)` 核查取数逻辑、口径公式与截断标记。
+   - 当查询结果超过 50 行预览（`preview_truncated=true`）需要查看第 51 行之后、按条件重筛或导出完整 CSV 时，直接调用 `get_frame(session_id, frame_id, ...)`，无需重跑 SQL。
+   - 交付正式数据结论或表格时，必须在末尾附一行轻量数据凭证，格式示例：`数据凭证：session=<session_id> / frame=<frame_id>（指标：<metrics>，口径版本：<catalog_version>，保存 <row_count> 行，preview_truncated=<true/false>，limit_truncated=<true/false>）`，方便分析师和工程师在 Langfuse 或本地离线复核。
    - 必须明确声明：**代数贡献拆解与跨指标共现相关性不等同于因果证明（Algebraic contribution decomposition and cross-domain correlation are not causal proof）**，最终业务根因仍需结合一线系统日志或变更记录进一步验证。

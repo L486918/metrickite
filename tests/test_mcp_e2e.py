@@ -47,10 +47,6 @@ def test_mcp_closed_loop_investigation(
                 "compare_periods",
                 "breakdown_contribution",
                 "inspect_session",
-                "start_trace",
-                "record_trace_events",
-                "finish_trace",
-                "inspect_trace", "verify_claim", "trace_value", "list_traces",
                 "get_frame",
             }
 
