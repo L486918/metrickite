@@ -845,6 +845,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="MCP server name announced during handshake.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if os.environ.get("METRICKITE_OTEL_EXPORT_OTLP", "1") != "0":
+        try:
+            from metrickite.otel_bootstrap import configure_default_otlp_exporter
+
+            configure_default_otlp_exporter()
+        except ImportError:
+            # API-only installations remain valid and stay at No-Op.
+            pass
     run_mcp_server(
         model_path=args.model_path,
         db_path=args.db_path,
