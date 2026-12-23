@@ -16,7 +16,7 @@ from metrickite.mcp_server.sop import render_analyst_sop
 from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.observability import observed_tool
 from metrickite.runtime.delivery import frame_payload
-from metrickite.runtime.evidence import evidence_gaps
+from metrickite.runtime.evidence import cell_evidence, evidence_gaps
 from metrickite.runtime.engine import (
     AnalysisEngine,
     METRICKITE_CN_NAME,
@@ -520,6 +520,41 @@ def create_mcp_server(
                 "code": "FRAME_READ_FAILED",
                 "message": "Could not read the saved frame and its metadata.",
             }
+
+    @tool(annotations={"readOnlyHint": True})
+    def get_cell_evidence(
+        session_id: str,
+        frame_id: str,
+        evidence_id: str,
+        row: int,
+        column: str,
+    ) -> dict[str, Any]:
+        """Read one saved cell by its stable saved-row coordinate and verify cell evidence id."""
+        try:
+            store = SessionStore(state["sessions_dir"], create=False)
+            df, meta = store.load_frame(session_id, frame_id, preserve_decimal=True)
+            if not evidence_id.startswith("ev_") or len(evidence_id) != 35:
+                return {"ok": False, "code": "INVALID_EVIDENCE_ID", "message": "Evidence id is invalid."}
+            if row < 0 or row >= len(df) or column not in df.columns:
+                return {
+                    "ok": False,
+                    "code": "EVIDENCE_CELL_NOT_FOUND",
+                    "message": "Saved row or column does not exist.",
+                    "received": {"row": row, "column": column},
+                }
+            cell = cell_evidence(meta, df, row, column)
+            if evidence_id != cell["cell_evidence_id"]:
+                return {
+                    "ok": False,
+                    "code": "EVIDENCE_ID_MISMATCH",
+                    "message": "Evidence id does not match this saved cell.",
+                    "received": evidence_id,
+                }
+            return {"ok": True, **cell}
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+        except (OSError, ValueError, TypeError):
+            return {"ok": False, "code": "EVIDENCE_READ_FAILED", "message": "Could not read cell evidence."}
 
     @mcp.prompt()
     def metrickite_analyst_sop(question: str | None = None) -> str:

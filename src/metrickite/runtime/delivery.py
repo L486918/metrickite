@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from metrickite.compiler.query import OrderClause
 from metrickite.errors import StructuredQueryError
-from metrickite.runtime.evidence import metadata_payload
+from metrickite.runtime.evidence import cell_evidence, metadata_payload
 from metrickite.runtime.executor import df_to_json_records
 
 
@@ -149,6 +149,14 @@ def frame_payload(
         "presentation": {
             "order_by": [clause.model_dump() for clause in order],
             "amount_columns": amounts,
+        },
+        "cell_evidence_ids": {
+            column: [
+                cell_evidence(meta, df, index, column)["cell_evidence_id"]
+                for index in range(len(df))
+            ]
+            for column in meta.get("columns", [])
+            if column in df.columns and (amounts or True)
         },
         "rows": rows,
     }

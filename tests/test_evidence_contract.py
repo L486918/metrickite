@@ -40,6 +40,7 @@ datasets:
     source: ledger
     fields:
       - {name: account, expression: {sql: account}, datatype: Integer, dimension: {is_time: false}}
+      - {name: booked_on, expression: {sql: booked_on}, datatype: Date}
       - {name: credit, expression: {sql: credit}, datatype: Decimal}
     metrics:
       - name: receipts
@@ -54,8 +55,11 @@ datasets:
     with duckdb.connect(str(db)) as conn:
         conn.execute(
             """
-            CREATE TABLE ledger (account INTEGER, credit DECIMAL(30, 3));
-            INSERT INTO ledger VALUES (1, 10.005), (2, 10.005), (3, 20.000);
+            CREATE TABLE ledger (account INTEGER, booked_on DATE, credit DECIMAL(30, 3));
+            INSERT INTO ledger VALUES
+              (1, DATE '2023-06-01', 10.005),
+              (2, DATE '2023-06-01', 10.005),
+              (3, DATE '2023-06-01', 20.000);
             """
         )
     return model, db
@@ -182,5 +186,106 @@ def test_unknown_data_version_stays_explicit(tmp_path: Path):
             assert result["evidence"]["data_version"] == "unknown"
             assert result["evidence"]["evidence_gaps"] == []
             assert result["evidence"]["evidence_complete"] is True
+
+    asyncio.run(run())
+
+
+def test_same_amount_cells_have_distinct_lookup_ids(tmp_path: Path):
+    model, db = _write_workspace(tmp_path)
+    sessions = tmp_path / "sessions"
+
+    async def run():
+        async with Client(create_mcp_server(model, db, sessions)) as client:
+            result = await _query(client)
+            assert result["ok"] is True
+            assert result["cell_evidence_ids"]["receipts"][0] != result["cell_evidence_ids"]["receipts"][1]
+
+            first = (
+                await client.call_tool("get_cell_evidence", {
+                    "session_id": result["session_id"],
+                    "frame_id": result["frame_id"],
+                    "evidence_id": result["cell_evidence_ids"]["receipts"][0],
+                    "row": 0,
+                    "column": "receipts",
+                })
+            ).data
+            second = (
+                await client.call_tool("get_cell_evidence", {
+                    "session_id": result["session_id"],
+                    "frame_id": result["frame_id"],
+                    "evidence_id": result["cell_evidence_ids"]["receipts"][1],
+                    "row": 1,
+                    "column": "receipts",
+                })
+            ).data
+            values = [first["raw_value"], second["raw_value"]]
+            assert values == ["10.005", "10.005"] or values == ["20.000", "10.005"]
+            assert first["cell_evidence_id"] != second["cell_evidence_id"]
+            assert first["row_coordinate"]["value"] == 0
+            assert second["row_coordinate"]["value"] == 1
+            assert first["metric_definition"]["expression"] == "SUM(credit)"
+            assert "sum(base.credit)" in first["calculation"]["compiled_sql"].lower()
+
+        async with Client(create_mcp_server(sessions_dir=sessions)) as client:
+            bad = (
+                await client.call_tool("get_cell_evidence", {
+                    "session_id": result["session_id"],
+                    "frame_id": result["frame_id"],
+                    "evidence_id": result["cell_evidence_ids"]["receipts"][0],
+                    "row": 1,
+                    "column": "receipts",
+                })
+            ).data
+            assert bad["ok"] is False and bad["code"] == "EVIDENCE_ID_MISMATCH"
+
+    asyncio.run(run())
+
+
+def test_analysis_cells_keep_parent_and_rule_context(tmp_path: Path):
+    model, db = _write_workspace(tmp_path)
+    sessions = tmp_path / "sessions"
+
+    async def run():
+        async with Client(create_mcp_server(model, db, sessions)) as client:
+            compare = (await client.call_tool("compare_periods", {
+                "metrics": ["receipts"],
+                "current_start": "2023-01-01", "current_end": "2024-01-01",
+                "baseline_start": "2022-01-01", "baseline_end": "2023-01-01",
+                "session_id": "compare",
+            })).data
+            breakdown = (await client.call_tool("breakdown_contribution", {
+                "metric": "receipts",
+                "current_start": "2023-01-01", "current_end": "2024-01-01",
+                "baseline_start": "2022-01-01", "baseline_end": "2023-01-01",
+                "by_dimension": "ledger.account", "session_id": "breakdown",
+            })).data
+            assert compare["ok"] is True
+            assert breakdown["ok"] is True
+
+        async with Client(create_mcp_server(sessions_dir=sessions)) as client:
+            compare_evidence = (
+                await client.call_tool("get_cell_evidence", {
+                    "session_id": "compare", "frame_id": compare["frame_id"],
+                    "evidence_id": compare["cell_evidence_ids"]["receipts_abs_change"][0],
+                    "row": 0, "column": "receipts_abs_change",
+                })
+            ).data
+            assert compare_evidence["calculation"]["parent_frame_ids"] == [
+                compare["parent_frame_ids"][0], compare["parent_frame_ids"][1],
+            ]
+            assert compare_evidence["calculation"]["operation"] == "compare_periods"
+
+            breakdown_evidence = (
+                await client.call_tool("get_cell_evidence", {
+                    "session_id": "breakdown", "frame_id": breakdown["frame_id"],
+                    "evidence_id": breakdown["cell_evidence_ids"]["contribution_share"][0],
+                    "row": 0, "column": "contribution_share",
+                })
+            ).data
+            assert breakdown_evidence["calculation"]["parent_frame_ids"] == [
+                breakdown["parent_frame_ids"][0], breakdown["parent_frame_ids"][1],
+            ]
+            assert breakdown_evidence["calculation"]["operation"] == "breakdown_contribution"
+            assert breakdown_evidence["calculation"]["summary"]["method"] == "additive"
 
     asyncio.run(run())

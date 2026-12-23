@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+from metrickite.runtime.executor import to_json_scalar
 
 from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 
@@ -56,6 +62,8 @@ def make_evidence(
         "frame_id": frame_id,
         "store_id": store_id,
         "content_hash": content_hash,
+        "row_coordinate": meta.get("row_coordinate"),
+        "column": meta.get("column"),
         "operation": meta.get("operation", "unknown"),
         "catalog_version": meta.get("catalog_version"),
         "data_version": meta.get("data_version", UNKNOWN_DATA_VERSION),
@@ -116,6 +124,51 @@ def metadata_payload(meta: dict[str, Any]) -> dict[str, Any]:
         "data_version": meta.get("data_version", UNKNOWN_DATA_VERSION),
         "engine_version": meta.get("engine_version"),
         "verified_at_read": bool(meta.get("evidence_verified_at_read")),
+        "coordinate_basis": meta.get("coordinate_basis", "saved_row_ordinal"),
         "evidence_gaps": gaps,
         "evidence_complete": not gaps and bool(meta.get("evidence_verified_at_read")),
+    }
+
+
+def cell_evidence(meta: dict[str, Any], df: "pd.DataFrame", row: int, column: str) -> dict[str, Any]:
+    """Return a stable saved-row cell with its metric and calculation context."""
+    metric = meta.get("business_scope", {}).get("metrics", {}).get(column)
+    if column not in df.columns:
+        raise KeyError(column)
+    raw = df.iloc[row][column]
+    if isinstance(raw, Decimal):
+        raw_value = str(raw) if raw.is_finite() else None
+    else:
+        raw_value = to_json_scalar(raw)
+    evidence_meta = make_evidence(
+        store_id=meta.get("store_id", ""),
+        session_id=meta.get("session_id", ""),
+        frame_id=meta.get("frame_id", ""),
+        content_hash=meta.get("content_hash", ""),
+        meta={**meta, "row_coordinate": {"kind": "saved_row_ordinal", "value": row}, "column": column},
+    )
+    return {
+        "evidence_id": meta.get("evidence_id"),
+        "cell_evidence_id": evidence_meta["evidence_id"],
+        "session_id": meta.get("session_id"),
+        "frame_id": meta.get("frame_id"),
+        "row_coordinate": {"kind": "saved_row_ordinal", "value": row},
+        "column": column,
+        "metric": column,
+        "raw_value": raw_value,
+        "metric_definition": metric,
+        "traceability": meta.get("traceability"),
+        "calculation": {
+            "query": meta.get("query", {}),
+            "business_scope": meta.get("business_scope", {}),
+            "compiled_sql": meta.get("compiled_sql"),
+            "parent_frame_ids": meta.get("parent_frame_ids", []),
+            "operation": meta.get("operation"),
+            "execution_source": meta.get("execution_source", "unknown"),
+            "summary": meta.get("summary", {}),
+        },
+        "completeness": {
+            "frame_complete": meta.get("frame_complete"),
+            "limit_truncated": meta.get("limit_truncated"),
+        },
     }
