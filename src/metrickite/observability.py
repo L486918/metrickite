@@ -30,6 +30,7 @@ _SCALAR_FIELDS = (
     "limit_truncated",
     "preview_truncated",
     "export_file",
+    "report_file",
     "citation",
     "failure_stage",
 )

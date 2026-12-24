@@ -23,7 +23,12 @@ from metrickite.compiler.query import (
 )
 from metrickite.compiler.sql_builder import SqlBuilder
 from metrickite.errors import ExecutionError, SemanticEngineError, StructuredQueryError, suggest_candidates
-from metrickite.runtime.delivery import MAX_PREVIEW_ROWS, frame_payload, parse_order_by
+from metrickite.runtime.delivery import MAX_PREVIEW_ROWS, frame_payload, parse_order_by, sort_frame
+from metrickite.runtime.derived_lineage import (
+    attach_compare_cell_calculations,
+    breakdown_cell_calculations,
+    frame_indexes,
+)
 from metrickite.runtime.evidence import UNKNOWN_DATA_VERSION, data_version
 from metrickite.runtime.executor import DuckDBExecutor, QueryExecutor
 from metrickite.runtime.session import SessionStore
@@ -551,8 +556,16 @@ class AnalysisEngine:
         filters: list[dict[str, Any]] | None = None,
         explicit_paths: dict[str, list[str]] | None = None,
         session_id: str | None = None,
+        order_by: list[dict[str, Any]] | None = None,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         try:
+            if limit is not None and (
+                isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000
+            ):
+                raise StructuredQueryError(
+                    "INVALID_COMPARE_LIMIT", "compare_periods limit must be an integer from 1 to 10000.",
+                )
             c_start = _parse_date_or_datetime(current_start, "current_start")
             c_end = _parse_date_or_datetime(current_end, "current_end")
             b_start = _parse_date_or_datetime(baseline_start, "baseline_start")
@@ -561,6 +574,38 @@ class AnalysisEngine:
             dims = list(dict.fromkeys(dimensions or []))
             unique_metrics = list(dict.fromkeys(metrics))
             paths = dict(explicit_paths or {})
+            period_days = max(
+                (c_end - c_start).days, (b_end - b_start).days,
+            )
+            if period_days > 366:
+                raise StructuredQueryError(
+                    "COMPARE_TIME_RANGE_TOO_WIDE",
+                    "Each compare_periods range may cover at most one full calendar year.",
+                    expected="<= 366 days per period",
+                    received={"current_days": (c_end - c_start).days, "baseline_days": (b_end - b_start).days},
+                    repair_hint="Split a multi-year investigation into separate comparisons.",
+                )
+
+            comparison_planner = self.planner
+            if period_days == 366:
+                # A full non-leap calendar year is 366 half-open days. Keep the
+                # ordinary query guardrail unchanged and only allow paired totals.
+                from copy import copy
+                from dataclasses import replace
+
+                comparison_planner = copy(self.planner)
+                comparison_planner.catalog = replace(
+                    self.catalog,
+                    datasets={
+                        name: replace(
+                            dataset,
+                            max_range_days=(
+                                366 if dataset.max_range_days == 365 else dataset.max_range_days
+                            ),
+                        )
+                        for name, dataset in self.catalog.datasets.items()
+                    },
+                )
 
             cur_query = MetricQuery(
                 metrics=unique_metrics,
@@ -570,6 +615,7 @@ class AnalysisEngine:
                 time_dimension=time_dimension,
                 filters=filter_clauses,
                 explicit_paths=paths,
+                limit=10000,
             )
             base_query = MetricQuery(
                 metrics=unique_metrics,
@@ -579,12 +625,31 @@ class AnalysisEngine:
                 time_dimension=time_dimension,
                 filters=filter_clauses,
                 explicit_paths=paths,
+                limit=10000,
             )
-            cur_plan = self.planner.plan(cur_query)
-            base_plan = self.planner.plan(base_query)
-            cur_df, cur_lineage = self._execute_plan(cur_plan)
-            base_df, base_lineage = self._execute_plan(base_plan)
+            cur_plan = comparison_planner.plan(cur_query)
+            base_plan = comparison_planner.plan(base_query)
+            with self.executor.snapshot():
+                cur_df, cur_lineage = self._execute_plan(cur_plan)
+                base_df, base_lineage = self._execute_plan(base_plan)
+            parent_frames_complete = not (
+                cur_lineage["limit_truncated"] or base_lineage["limit_truncated"]
+            )
+            if limit is not None and not parent_frames_complete:
+                raise StructuredQueryError(
+                    "COMPARE_TOP_N_SOURCE_INCOMPLETE",
+                    "Top-N comparison requires complete current and baseline candidate frames.",
+                    repair_hint=(
+                        "Narrow the dimensions or filters to at most 10000 candidate groups per period. "
+                        "MetricKite will not rank a truncated candidate set."
+                    ),
+                )
             compared_df = compare_periods_df(cur_df, base_df, dims, unique_metrics)
+            order = parse_order_by(order_by)
+            compared_df = sort_frame(compared_df, order).reset_index(drop=True)
+            truncated = limit is not None and len(compared_df) > limit
+            if limit is not None:
+                compared_df = compared_df.head(limit).reset_index(drop=True)
 
             sid = self.session_store.ensure_session(session_id)
             cur_meta = self.session_store.save_frame(
@@ -601,6 +666,40 @@ class AnalysisEngine:
                 catalog_version=self.catalog.version_hash,
                 **base_lineage,
             )
+            current_index = frame_indexes(
+                cur_meta["frame_id"], cur_df, cur_meta, dims, unique_metrics,
+            )
+            baseline_index = frame_indexes(
+                base_meta["frame_id"], base_df, base_meta, dims, unique_metrics,
+            )
+            cell_calculations = attach_compare_cell_calculations(
+                compared_df, cur_meta["frame_id"], base_meta["frame_id"],
+                current_index, baseline_index,
+            )
+            comparison_lineage = self._analysis_lineage(cur_meta, base_meta)
+            comparison_lineage["cell_calculations"] = cell_calculations
+            comparison_lineage["data_version"] = cur_meta["data_version"]
+            comparison_lineage["engine_version"] = METRICKITE_VERSION
+            if cur_meta["data_version"] != base_meta["data_version"]:
+                comparison_lineage["data_version"] = UNKNOWN_DATA_VERSION
+            comparison_lineage["limit_truncated"] = (
+                truncated or comparison_lineage["limit_truncated"]
+            )
+            comparison_lineage["business_scope"]["comparison"] = {
+                "operator": "compare_periods",
+                "source_columns": {
+                    f"{metric}_current": {"frame_id": cur_meta["frame_id"], "column": metric}
+                    for metric in unique_metrics
+                } | {
+                    f"{metric}_baseline": {"frame_id": base_meta["frame_id"], "column": metric}
+                    for metric in unique_metrics
+                },
+                "relative_change_denominator": "ABS(baseline_value)",
+                "missing_value_policy": "null_without_zero_imputation",
+                "parent_frames_complete": parent_frames_complete,
+                "parent_candidate_limit": 10000,
+                "selection": "top_n_after_full_outer_comparison" if limit is not None else "full_comparison",
+            }
             cmp_meta = self.session_store.save_frame(
                 sid,
                 compared_df,
@@ -614,8 +713,10 @@ class AnalysisEngine:
                     "time_dimension": time_dimension,
                     "filters": filters or [],
                     "explicit_paths": paths,
+                    "order_by": [clause.model_dump() for clause in order],
+                    "limit": limit,
                 },
-                **self._analysis_lineage(cur_meta, base_meta),
+                **comparison_lineage,
             )
             return frame_payload(compared_df, cmp_meta)
         except SemanticEngineError as exc:
@@ -689,6 +790,7 @@ class AnalysisEngine:
                 time_dimension=time_dimension,
                 filters=filter_clauses,
                 explicit_paths=paths,
+                limit=10000,
             )
             base_query = MetricQuery(
                 metrics=fetch_metrics,
@@ -698,6 +800,7 @@ class AnalysisEngine:
                 time_dimension=time_dimension,
                 filters=filter_clauses,
                 explicit_paths=paths,
+                limit=10000,
             )
             cur_plan = self.planner.plan(cur_query)
             base_plan = self.planner.plan(base_query)
@@ -735,6 +838,29 @@ class AnalysisEngine:
                 catalog_version=self.catalog.version_hash,
                 **base_lineage,
             )
+            breakdown_lineage = self._analysis_lineage(cur_meta, base_meta)
+            breakdown_lineage["engine_version"] = METRICKITE_VERSION
+            breakdown_lineage["data_version"] = cur_meta["data_version"]
+            if cur_meta["data_version"] != base_meta["data_version"]:
+                breakdown_lineage["data_version"] = UNKNOWN_DATA_VERSION
+            breakdown_lineage["cell_calculations"] = breakdown_cell_calculations(
+                result.df,
+                result,
+                {"df": cur_df, "meta": cur_meta},
+                {"df": base_df, "meta": base_meta},
+                cur_meta["frame_id"],
+                base_meta["frame_id"],
+                by_dimension,
+                metric,
+                (
+                    m_def.ratio_components.numerator
+                    if m_def.ratio_components is not None else None
+                ),
+                (
+                    m_def.ratio_components.denominator
+                    if m_def.ratio_components is not None else None
+                ),
+            )
             summary = {
                 "metric": result.metric,
                 "by_dimension": result.by_dimension,
@@ -760,7 +886,7 @@ class AnalysisEngine:
                     "explicit_paths": paths,
                 },
                 summary=summary,
-                **self._analysis_lineage(cur_meta, base_meta),
+                **breakdown_lineage,
             )
 
             return {**frame_payload(result.df, bd_meta), **summary}

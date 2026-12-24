@@ -132,6 +132,7 @@ class SessionStore:
         engine_version: str | None = None,
         limit_truncated: bool | None = None,
         limit_probe_sql: str | None = None,
+        cell_calculations: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         sid = self.ensure_session(session_id)
         s_dir = self._session_dir(sid)
@@ -151,6 +152,7 @@ class SessionStore:
                 "compiled_sql": compiled_sql,
                 "execution_source": execution_source or ("independent_sql" if compiled_sql else "unknown"),
                 "business_scope": _json_sanitize(business_scope or {}),
+                "cell_calculations": _json_sanitize(cell_calculations or {}),
                 "query_limit": (query or {}).get("limit"),
                 "limit_probe_sql": limit_probe_sql,
                 "limit_truncated": limit_truncated,

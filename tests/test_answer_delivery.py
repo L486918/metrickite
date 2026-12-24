@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from pathlib import Path
 
 from metrickite.errors import StructuredQueryError
 from metrickite.runtime.answer_delivery import LLM_WARNING, render_number_answer, render_number_table
@@ -136,6 +137,10 @@ def test_real_delivery_binding_review_and_span_attributes(tmp_path):
 
     async def run():
         async with Client(create_mcp_server(sessions_dir=root)) as client:
+            report = (await client.call_tool("export_cell_evidence", {
+                "session_id": "analysis", "frame_id": frame["frame_id"], "rows": [0],
+            })).data
+            assert report["ok"] is True
             good = (await client.call_tool("render_number_delivery", {
                 "numbers": [{
                     "token": "{n}", "raw_value": "12.50", "display_value": "12.50",
@@ -151,6 +156,7 @@ def test_real_delivery_binding_review_and_span_attributes(tmp_path):
             assert good["delivery_checks"]["delivery_verified"] is True
             assert good["delivery_gaps"] == []
             assert good["delivery_review"]["langfuse_attributes"]["metrickite.delivery_verified"] is True
+            assert good["numbers"][0]["evidence_link"].endswith(f"#cell-{cell_id}")
 
             bad = (await client.call_tool("render_number_delivery", {
                 "numbers": [{
@@ -178,5 +184,18 @@ def test_real_delivery_binding_review_and_span_attributes(tmp_path):
             assert missing["delivery_gaps"][0]["kind"] == "missing_adjacent_warning"
             assert missing["delivery_checks"]["warnings_complete"] is False
             assert missing["delivery_review"]["langfuse_attributes"]["metrickite.warnings_complete"] is False
+
+            Path(good["numbers"][0]["evidence_link"].split("#", 1)[0]).unlink()
+            without_report = (await client.call_tool("render_number_delivery", {
+                "numbers": [{
+                    "token": "{n}", "raw_value": "12.50", "display_value": "12.50",
+                    "source": "metrickite", "evidence_id": cell_id,
+                    "session_id": "analysis", "frame_id": frame["frame_id"],
+                    "row_coordinate": 0, "column": "amount",
+                }],
+                "template": "金额是 {n}", "mode": "normal",
+            })).data
+            assert without_report["numbers"][0]["evidence_link"] is None
+            assert without_report["delivery_checks"]["delivery_verified"] is False
 
     asyncio.run(run())

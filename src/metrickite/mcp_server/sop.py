@@ -23,7 +23,7 @@ METRICKITE_ANALYST_SOP = """# MetricKite (溯鸢) — Analyst Skill SOP
 
 2. **探索数据变化（Explore）：遵循标准漏斗排查工作流**
    - **Preview（可选干跑 `explain_query`）**：执行大表或复杂跨表多跳查询前，可先用 `explain_query` 预览编译 SQL 与 Join 路径。
-   - **Step 1 — 宏观对比 (`compare_periods`)**：按核心宏观维度对比当期与基期（半开区间 `[start, end)`），识别波动最大的分组，并核查 `present_current` / `present_baseline` 以区分“缺行”与“空值”。
+   - **Step 1 — 宏观对比 (`compare_periods`)**：按核心宏观维度对比当期与基期（半开区间 `[start, end)`），识别波动最大的分组，并核查 `present_current` / `present_baseline` 以区分“缺行”与“空值”。排序使用 `order_by`，Top-N 使用 `limit`，差额与相对变化不得改用 DuckDB、Python 或心算。工具会先验证两期候选帧完整，候选超过受控上限时拒绝排名，需缩小筛选范围。`<metric>_rel_change` 保存比例原值，展示百分比仅是格式转换。
    - **Step 2 — 维度贡献拆解 (`breakdown_contribution`)**：
      - 可加指标使用加性贡献拆解；比率指标使用对称 Rate/Mix + Entry/Exit 拆解（核验 `reconciliation_error < 1e-9`）；
      - 沿最大贡献/拖累切片逐层追加 `filters` 下钻。
@@ -38,7 +38,8 @@ METRICKITE_ANALYST_SOP = """# MetricKite (溯鸢) — Analyst Skill SOP
 4. **追溯分析结论（Trace）：结论附带数据凭证、离线查口径与认识论边界声明**
    - **Step 4 — 血缘回溯 (`inspect_session`)**：汇报结论前核查本次 `session_id` 固化的 `frame_id` 及对应编译 SQL 与指标定义（`business_scope`）。即使原模型和数据库离线，也可调用 `inspect_session(session_id, frame_id)` 核查取数逻辑、口径公式与截断标记。
    - 当查询结果超过 50 行预览（`preview_truncated=true`）需要查看第 51 行之后、按条件重筛或导出完整 CSV 时，直接调用 `get_frame(session_id, frame_id, ...)`，无需重跑 SQL。
-   - 交付正式数据结论或表格时，必须在末尾附一行轻量数据凭证，格式示例：`数据凭证：session=<session_id> / frame=<frame_id>（指标：<metrics>，口径版本：<catalog_version>，保存 <row_count> 行，preview_truncated=<true/false>，limit_truncated=<true/false>）`，方便分析师和工程师在 Langfuse 或本地离线复核。
+   - 正式交付展示数字时，必须直接调用 `deliver_frame_numbers(session_id, frame_id, rows, numbers, template, mode="strict", output_format="text")` 一步生成离线 HTML 报告、数字链接和轻量数据凭证。rows 包含所有展示行，numbers 每项只填 token、row、column 和 display_format。金额使用 amount，差额使用 signed_amount，比例转百分比使用 percent 或 signed_percent。每个 token 必须是模板中唯一的 ASCII 花括号占位符，例如 `{amount_1}`，禁止复用 `{n}` 或使用中文占位符。最终回答只能原样使用返回 text，不得删除链接、追加报告路径或另写带数字的总结。非 MetricKite 数字只能通过 render_number_delivery normal 模式以 llm 来源交付，并保留紧邻的准确性警示。
+   - 用户追问某个数字时，使用凭证中的 session、frame 和单元格 evidence_id，调用 `get_cell_evidence(session_id, frame_id, evidence_id, row, column)` 展示原始值、公式、SQL、口径和父级 frame。不要把整帧 evidence_id 当作单元格 evidence_id。
    - 必须明确声明：**代数贡献拆解与跨指标共现相关性不等同于因果证明（Algebraic contribution decomposition and cross-domain correlation are not causal proof）**，最终业务根因仍需结合一线系统日志或变更记录进一步验证。"""
 
 

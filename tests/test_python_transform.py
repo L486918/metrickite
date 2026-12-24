@@ -92,6 +92,24 @@ def test_transform_success_lineage_and_rejects_unsafe_paths(tmp_path: Path):
             assert cell["calculation"]["parent_frame_ids"] == [frame["frame_id"]]
             assert cell["calculation"]["business_scope"]["inputs"][0]["evidence_id"] == frame["evidence_id"]
             assert cell["calculation"]["business_scope"]["code_hash"].startswith("sha256:")
+            assert cell["calculation"]["operator"] == "python_transform"
+            assert cell["calculation"]["expression"].startswith("受控 Python 转换")
+            assert len(cell["calculation"]["input_cells"]) == 3
+            assert {item["frame_id"] for item in cell["calculation"]["input_cells"]} == {frame["frame_id"]}
+            assert {item["raw_value"] for item in cell["calculation"]["input_cells"]} == {
+                "1.25", "2.25", "3.25",
+            }
+            assert all(
+                item["cell_evidence_id"].startswith("ev_")
+                for item in cell["calculation"]["input_cells"]
+            )
+
+            report = (await client.call_tool("export_cell_evidence", {
+                "session_id": "analysis", "frame_id": result["frame_id"], "rows": [0],
+            })).data
+            document = Path(report["report_path"]).read_text(encoding="utf-8")
+            assert "受控 Python 转换" in document
+            assert "直接输入单元格" in document
 
     asyncio.run(run())
 

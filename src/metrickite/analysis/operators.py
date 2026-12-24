@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import math
 from typing import Any
 
@@ -46,6 +47,13 @@ def _to_float_zero(val: Any) -> float:
     return 0.0 if parsed is None else parsed
 
 
+def _to_decimal_or_none(val: Any) -> Decimal | float | None:
+    parsed = _to_float_or_none(val)
+    if parsed is None:
+        return None
+    return val if isinstance(val, Decimal) else parsed
+
+
 def compare_periods_df(
     current_df: pd.DataFrame,
     baseline_df: pd.DataFrame,
@@ -61,8 +69,8 @@ def compare_periods_df(
             "present_baseline": present_base,
         }
         for m in metrics:
-            cur_val = _to_float_or_none(current_df.iloc[0][m]) if present_cur else None
-            base_val = _to_float_or_none(baseline_df.iloc[0][m]) if present_base else None
+            cur_val = _to_decimal_or_none(current_df.iloc[0][m]) if present_cur else None
+            base_val = _to_decimal_or_none(baseline_df.iloc[0][m]) if present_base else None
             abs_chg, rel_chg = _compute_deltas(cur_val, base_val)
             row[f"{m}_current"] = cur_val
             row[f"{m}_baseline"] = base_val
@@ -94,24 +102,29 @@ def compare_periods_df(
         abs_vals: list[float | None] = []
         rel_vals: list[float | None] = []
         for c_raw, b_raw in zip(merged[f"{m}__cur"], merged[f"{m}__base"]):
-            c_val = _to_float_or_none(c_raw)
-            b_val = _to_float_or_none(b_raw)
+            c_val = _to_decimal_or_none(c_raw)
+            b_val = _to_decimal_or_none(b_raw)
             abs_chg, rel_chg = _compute_deltas(c_val, b_val)
             cur_vals.append(c_val)
             base_vals.append(b_val)
             abs_vals.append(abs_chg)
             rel_vals.append(rel_chg)
-        out_cols[f"{m}_current"] = pd.array(cur_vals, dtype="float64")
-        out_cols[f"{m}_baseline"] = pd.array(base_vals, dtype="float64")
-        out_cols[f"{m}_abs_change"] = pd.array(abs_vals, dtype="float64")
-        out_cols[f"{m}_rel_change"] = pd.array(rel_vals, dtype="float64")
+        for suffix, values in (
+            ("current", cur_vals), ("baseline", base_vals),
+            ("abs_change", abs_vals), ("rel_change", rel_vals),
+        ):
+            has_decimal = any(isinstance(value, Decimal) for value in values)
+            out_cols[f"{m}_{suffix}"] = (
+                pd.array([float("nan") if value is None else value for value in values], dtype="object")
+                if has_decimal else pd.array(values, dtype="float64")
+            )
 
     return pd.DataFrame(out_cols)
 
 
 def _compute_deltas(
-    cur_val: float | None, base_val: float | None
-) -> tuple[float | None, float | None]:
+    cur_val: Decimal | float | None, base_val: Decimal | float | None
+) -> tuple[Decimal | float | None, Decimal | float | None]:
     if cur_val is None or base_val is None:
         return None, None
     abs_chg = cur_val - base_val

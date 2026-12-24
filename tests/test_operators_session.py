@@ -106,6 +106,17 @@ def test_compare_periods_missing_groups_zero_baseline_and_null_distinction() -> 
     assert bool(cmp_df.loc["ExitCity", "present_baseline"]) is True
 
 
+def test_compare_periods_preserves_decimal_arithmetic() -> None:
+    from decimal import Decimal
+
+    current = pd.DataFrame([{"account": "A", "amount": Decimal("1013281.51")}])
+    baseline = pd.DataFrame([{"account": "A", "amount": Decimal("877359.05")}])
+    result = compare_periods_df(current, baseline, ["account"], ["amount"])
+    assert result.iloc[0]["amount_abs_change"] == Decimal("135922.46")
+    assert result.iloc[0]["amount_current"] == Decimal("1013281.51")
+    assert result.iloc[0]["amount_baseline"] == Decimal("877359.05")
+
+
 def test_rate_mix_synthetic_entry_exit_reconciliation() -> None:
     base_df = pd.DataFrame(
         [

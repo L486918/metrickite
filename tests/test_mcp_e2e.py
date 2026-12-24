@@ -49,9 +49,17 @@ def test_mcp_closed_loop_investigation(
                 "inspect_session",
                 "get_frame",
                 "get_cell_evidence",
+                "export_cell_evidence",
+                "deliver_frame_numbers",
                 "render_number_delivery",
                 "run_python_transform",
             }
+            analysis_tools = {tool.name: tool for tool in tools}
+            for name in (
+                "explain_query", "query_metrics", "compare_periods", "breakdown_contribution",
+                "get_cell_evidence", "export_cell_evidence", "deliver_frame_numbers",
+            ):
+                assert analysis_tools[name].annotations.read_only_hint is True
 
             # 1b. Verify built-in SOP prompt and catalog/capabilities resources
             prompts = await client.list_prompts()

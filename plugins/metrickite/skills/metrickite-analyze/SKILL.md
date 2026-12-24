@@ -26,7 +26,7 @@ description: >
 
 2. **探索数据变化（Explore）：遵循标准漏斗排查工作流**
    - **Preview（可选干跑 `explain_query`）**：执行大表或复杂跨表多跳查询前，可先用 `explain_query` 预览编译 SQL 与 Join 路径。
-   - **Step 1 — 宏观对比 (`compare_periods`)**：按核心宏观维度对比当期与基期（半开区间 `[start, end)`），识别波动最大的分组，并核查 `present_current` / `present_baseline` 以区分“缺行”与“空值”。
+   - **Step 1 — 宏观对比 (`compare_periods`)**：按核心宏观维度对比当期与基期（半开区间 `[start, end)`），识别波动最大的分组，并核查 `present_current` / `present_baseline` 以区分“缺行”与“空值”。排序使用 `order_by=[{"field":"<metric>_abs_change","direction":"desc"}]`，Top-N 使用 `limit`，不得另行用 DuckDB、Python 或心算拼同比。`<metric>_rel_change` 是比例值，展示百分比只是格式化，原始凭证仍绑定保存的比例值。
    - **Step 2 — 维度贡献拆解 (`breakdown_contribution`)**：
      - 可加指标使用加性贡献拆解；比率指标使用对称 Rate/Mix + Entry/Exit 拆解（核验 `reconciliation_error < 1e-9`）；
      - 沿最大贡献/拖累切片逐层追加 `filters` 下钻。
@@ -41,5 +41,8 @@ description: >
 4. **追溯分析结论（Trace）：结论附带数据凭证、离线查口径与认识论边界声明**
    - **Step 4 — 血缘回溯 (`inspect_session`)**：汇报结论前核查本次 `session_id` 固化的 `frame_id` 及对应编译 SQL 与指标定义（`business_scope`）。即使原模型和数据库离线，也可调用 `inspect_session(session_id, frame_id)` 核查取数逻辑、口径公式与截断标记。
    - 当查询结果超过 50 行预览（`preview_truncated=true`）需要查看第 51 行之后、按条件重筛或导出完整 CSV 时，直接调用 `get_frame(session_id, frame_id, ...)`，无需重跑 SQL。
-   - 交付正式数据结论或表格时，必须在末尾附一行轻量数据凭证，格式示例：`数据凭证：session=<session_id> / frame=<frame_id>（指标：<metrics>，口径版本：<catalog_version>，保存 <row_count> 行，preview_truncated=<true/false>，limit_truncated=<true/false>）`，方便分析师和工程师在 Langfuse 或本地离线复核。
+   - 交付正式数据结论或表格时，必须直接调用 `deliver_frame_numbers(session_id, frame_id, rows, numbers, template, mode="strict", output_format="text")` 一步生成 HTML 报告、可点击数字和轻量数据凭证。不要先调用 `export_cell_evidence`。`rows` 列出所有展示单元格对应的保存行序号，`numbers` 每项只填 `token`、`row`、`column` 和可选显示格式，由工具绑定原始值和单元格 evidence_id。每个 token 必须是模板里唯一的 ASCII 花括号占位符，例如 token 为 `{amount_1}`，模板对应位置也写 `{amount_1}`。禁止把多个数字共用一个 `{n}`，也不要在 token 里添加中文或单位。金额使用 `display_format="amount"`，差额使用 `signed_amount`，比例转百分比使用 `percent` 或 `signed_percent`，不要手写换算后的展示值。最终回答只能原样使用工具返回的 `text`，其中已包含“打开 HTML 证据报告”链接和数据凭证，不得删除或改写 Markdown 链接、追加报告路径，也不得另写带数字的总结或结论段。报告无模型和数据库也可离线打开，包含公式、直接输入单元格和完整血缘 JSON。
+   - 使用 `compare_periods` 时，当期、基期、差额、相对变化分别使用对应列的单元格凭证。禁止把整帧 evidence_id 当成所有派生数字的证明。非 MetricKite 数字只能走 `render_number_delivery` 的 normal 模式，来源标为 `llm`，工具会紧邻数字提示“该数字由大模型生成，MetricKite 未参与计算，不负责其数据准确性”。不得把未经核实的数字标为 MetricKite 或 python_transform。
+   - `deliver_frame_numbers` 会自动附上 `session`、`frame` 和整帧 `evidence` 数据凭证，方便分析师和工程师在 Langfuse 或本地离线复核。同比 Top-N 会先检查两期完整候选帧。候选超过受控上限时工具拒绝排名，需缩小筛选范围；候选完整但请求 limit 之外仍有结果时，`limit_truncated=true` 仅表示展示集合被截断。
+   - 用户追问某个数字时，用单元格 evidence_id、保存行序号和列名调用 `get_cell_evidence(session_id, frame_id, evidence_id, row, column)` 反查。不要把整帧 evidence_id 当作单元格 evidence_id。
    - 必须明确声明：**代数贡献拆解与跨指标共现相关性不等同于因果证明（Algebraic contribution decomposition and cross-domain correlation are not causal proof）**，最终业务根因仍需结合一线系统日志或变更记录进一步验证。

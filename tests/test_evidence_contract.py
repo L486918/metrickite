@@ -287,5 +287,16 @@ def test_analysis_cells_keep_parent_and_rule_context(tmp_path: Path):
             ]
             assert breakdown_evidence["calculation"]["operation"] == "breakdown_contribution"
             assert breakdown_evidence["calculation"]["summary"]["method"] == "additive"
+            assert breakdown_evidence["calculation"]["operator"] == "breakdown_contribution"
+            assert "delta / total_delta" in breakdown_evidence["calculation"]["expression"]
+            input_cells = breakdown_evidence["calculation"]["input_cells"]
+            assert 2 <= len(input_cells) <= 4
+            assert {
+                item["column"] for item in input_cells
+            } == {"ledger.account", "receipts"}
+            assert all(
+                item["cell_evidence_id"].startswith("ev_")
+                for item in input_cells
+            )
 
     asyncio.run(run())

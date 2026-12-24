@@ -159,6 +159,22 @@ def cell_evidence(meta: dict[str, Any], df: "pd.DataFrame", row: int, column: st
         content_hash=meta.get("content_hash", ""),
         meta={**meta, "row_coordinate": {"kind": "saved_row_ordinal", "value": row}, "column": column},
     )
+    calculation = {
+        "query": meta.get("query", {}),
+        "business_scope": meta.get("business_scope", {}),
+        "compiled_sql": meta.get("compiled_sql"),
+        "parent_frame_ids": meta.get("parent_frame_ids", []),
+        "operation": meta.get("operation"),
+        "execution_source": meta.get("execution_source", "unknown"),
+        "summary": meta.get("summary", {}),
+    }
+    calculation.update(meta.get("cell_calculations", {}).get(f"{row}:{column}", {}))
+    metric_definition = metric or calculation.get("metric_definition")
+    if metric_definition is None and meta.get("execution_source") == "analysis":
+        metric_definition = {
+            "expression": calculation.get("expression"),
+            "source": "metrickite_deterministic_analysis",
+        }
     return {
         "evidence_id": meta.get("evidence_id"),
         "cell_evidence_id": evidence_meta["evidence_id"],
@@ -168,17 +184,9 @@ def cell_evidence(meta: dict[str, Any], df: "pd.DataFrame", row: int, column: st
         "column": column,
         "metric": column,
         "raw_value": raw_value,
-        "metric_definition": metric,
+        "metric_definition": metric_definition,
         "traceability": meta.get("traceability"),
-        "calculation": {
-            "query": meta.get("query", {}),
-            "business_scope": meta.get("business_scope", {}),
-            "compiled_sql": meta.get("compiled_sql"),
-            "parent_frame_ids": meta.get("parent_frame_ids", []),
-            "operation": meta.get("operation"),
-            "execution_source": meta.get("execution_source", "unknown"),
-            "summary": meta.get("summary", {}),
-        },
+        "calculation": calculation,
         "completeness": {
             "frame_complete": meta.get("frame_complete"),
             "limit_truncated": meta.get("limit_truncated"),

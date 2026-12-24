@@ -20,6 +20,7 @@ from metrickite.observability import observed_tool
 from metrickite.runtime.answer_delivery import render_number_answer, render_number_table
 from metrickite.runtime.delivery import frame_payload
 from metrickite.runtime.evidence import cell_evidence, evidence_gaps, metadata_payload
+from metrickite.runtime.evidence_report import export_evidence_report
 from metrickite.runtime.engine import (
     AnalysisEngine,
     METRICKITE_CN_NAME,
@@ -29,6 +30,8 @@ from metrickite.runtime.engine import (
 from metrickite.runtime.executor import DuckDBExecutor
 from metrickite.runtime.python_transform import AUTHORIZATION_TOKEN, execute_transform
 from metrickite.runtime.frame_reader import read_frame
+from metrickite.runtime.frame_delivery import render_frame_delivery
+from metrickite.runtime.derived_lineage import python_transform_cell_calculations
 from metrickite.runtime.session import SessionStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog, load_catalog_from_yaml
@@ -311,7 +314,7 @@ def create_mcp_server(
         except SemanticEngineError as exc:
             return exc.to_dict()
 
-    @tool()
+    @tool(annotations={"readOnlyHint": True})
     def explain_query(
         metrics: list[str],
         start_date: str | None = None,
@@ -343,7 +346,7 @@ def create_mcp_server(
             limit=limit,
         )
 
-    @tool()
+    @tool(annotations={"readOnlyHint": True})
     def query_metrics(
         metrics: list[str],
         start_date: str | None = None,
@@ -377,7 +380,7 @@ def create_mcp_server(
             limit=limit,
         )
 
-    @tool()
+    @tool(annotations={"readOnlyHint": True})
     def compare_periods(
         metrics: list[str],
         current_start: str,
@@ -389,8 +392,15 @@ def create_mcp_server(
         filters: list[dict[str, Any]] | None = None,
         explicit_paths: dict[str, list[str]] | None = None,
         session_id: str | None = None,
+        order_by: list[dict[str, Any]] | None = None,
+        limit: int | None = None,
     ) -> dict[str, Any]:
-        """Outer-align and compare current vs baseline period metrics with explicit presence flags. Prefer this MCP tool over manual Python; cite the returned citation in user-facing answers."""
+        """Outer-align and compare current vs baseline metrics with cell-level calculation lineage.
+
+        Use order_by on <metric>_abs_change or <metric>_rel_change and limit for deterministic
+        Top-N. The relative change is a decimal ratio, so display 0.117 as 11.7%. Never replace
+        this calculation with shell SQL, Python or mental arithmetic. Cite the returned citation.
+        """
         engine: AnalysisEngine | None = state["engine"]
         if engine is None:
             return _no_model_error()
@@ -405,9 +415,11 @@ def create_mcp_server(
             filters=filters,
             explicit_paths=explicit_paths,
             session_id=session_id,
+            order_by=order_by,
+            limit=limit,
         )
 
-    @tool()
+    @tool(annotations={"readOnlyHint": True})
     def breakdown_contribution(
         metric: str,
         current_start: str,
@@ -525,14 +537,70 @@ def create_mcp_server(
                 "message": "Could not read the saved frame and its metadata.",
             }
 
-    @tool()
+    @tool(annotations={"readOnlyHint": True})
+    def export_cell_evidence(
+        session_id: str,
+        frame_id: str,
+        rows: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Export an offline HTML lineage report for saved cells.
+
+        Pass zero-based saved row ordinals in rows, or omit rows for the full saved frame.
+        render_number_delivery links verified numbers to this report's matching cell anchors.
+        The report is local and includes query definitions, SQL and values.
+        """
+        try:
+            return export_evidence_report(
+                SessionStore(state["sessions_dir"], create=False), session_id, frame_id, rows,
+            )
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+        except (OSError, ValueError, TypeError):
+            return {"ok": False, "code": "EVIDENCE_REPORT_FAILED", "message": "Could not export cell evidence."}
+
+    @tool(annotations={"readOnlyHint": True})
+    def deliver_frame_numbers(
+        session_id: str,
+        frame_id: str,
+        rows: list[int],
+        numbers: list[dict[str, Any]],
+        template: str,
+        mode: str = "strict",
+        output_format: str = "text",
+    ) -> dict[str, Any]:
+        """Generate an HTML evidence report and clickable answer numbers in one mandatory delivery step.
+
+        Use rows for zero-based saved row ordinals. Each number needs token, row, column and
+        optional display_format (amount, percent, signed_amount, signed_percent). Prefer
+        display_format over model-written display_value. Raw values and cell evidence IDs are
+        resolved by MetricKite. Text tokens must be unique ASCII braced placeholders such as
+        {amount_1}; never reuse {n}. Include every displayed cell in rows. The returned text
+        already contains the HTML report link and data citation. Return it unchanged.
+        """
+        try:
+            return render_frame_delivery(
+                SessionStore(state["sessions_dir"], create=False),
+                session_id=session_id, frame_id=frame_id, rows=rows,
+                numbers=numbers, template=template, mode=mode, output_format=output_format,
+            )
+        except SemanticEngineError as exc:
+            return exc.to_dict()
+        except (OSError, ValueError, TypeError):
+            return {"ok": False, "code": "FRAME_DELIVERY_FAILED", "message": "Could not deliver saved frame numbers."}
+
+    @tool(annotations={"readOnlyHint": True})
     def render_number_delivery(
         numbers: list[dict[str, Any]],
         template: str,
         mode: str = "normal",
         output_format: str = "text",
     ) -> dict[str, Any]:
-        """Render a structured number manifest as text or table with adjacent source warnings."""
+        """Render a structured number manifest as text or table with adjacent source warnings.
+
+        Call export_cell_evidence first to turn verified cell values into Markdown evidence links.
+        Each number needs token, raw_value/display_value, source, evidence_id, session_id,
+        frame_id, row_coordinate (zero-based saved row) and column for verification and linking.
+        """
         try:
             if output_format not in {"text", "table"}:
                 return {
@@ -619,10 +687,16 @@ def create_mcp_server(
                     "content_hash": meta.get("content_hash"),
                     "row_count": len(df),
                     "columns": meta.get("columns"),
+                    "_meta": meta,
                 })
             output, execution = execute_transform(
                 inputs=loaded, code=code, params=params or {},
             )
+            cell_calculations = python_transform_cell_calculations(
+                output, loaded, input_records, code,
+            )
+            for record in input_records:
+                record.pop("_meta")
             output_meta = store.save_frame(
                 output_session_id or session_id,
                 output,
@@ -648,6 +722,7 @@ def create_mcp_server(
                 },
                 parent_frame_ids=[item["frame_id"] for item in input_records],
                 engine_version=METRICKITE_VERSION,
+                cell_calculations=cell_calculations,
             )
             return {
                 "ok": True,

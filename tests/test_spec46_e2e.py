@@ -118,6 +118,12 @@ def test_spec46_end_to_end_acceptance(model_yaml_path: Path, warehouse_db: Path,
                 current["evidence"]["evidence_id"]
             )
 
+            for parent in (current, transform):
+                report = (await client.call_tool("export_cell_evidence", {
+                    "session_id": current["session_id"], "frame_id": parent["frame_id"], "rows": [0],
+                })).data
+                assert report["ok"] is True
+
             verified = (await client.call_tool("render_number_delivery", {
                 "numbers": [
                     {
@@ -128,7 +134,7 @@ def test_spec46_end_to_end_acceptance(model_yaml_path: Path, warehouse_db: Path,
                         "row_coordinate": 0, "column": "gross_sales",
                     },
                     {
-                        "token": "{derived}", "raw_value": "8888", "display_value": "8,888", "unit": "元",
+                        "token": "{derived}", "raw_value": output_cell["raw_value"], "display_value": output_cell["raw_value"], "unit": "元",
                         "source": "python_transform", "evidence_id": output_cell["cell_evidence_id"],
                         "session_id": current["session_id"], "frame_id": transform["frame_id"],
                         "row_coordinate": 0, "column": "total",
@@ -142,6 +148,23 @@ def test_spec46_end_to_end_acceptance(model_yaml_path: Path, warehouse_db: Path,
             assert verified["delivery_checks"]["delivery_verified"] is True
             assert verified["delivery_review"]["langfuse_attributes"]["metrickite.delivery_verified"] is True
             assert verified["delivery_review"]["lookup"]["by_answer_id"].startswith("metrickite.answer_id=")
+            assert online.attributes["metrickite.delivery_verified"] is True
+
+            mismatched = (await client.call_tool("render_number_delivery", {
+                "numbers": [{
+                    "token": "{wrong}", "raw_value": "8888", "display_value": "8,888",
+                    "source": "python_transform", "evidence_id": output_cell["cell_evidence_id"],
+                    "session_id": current["session_id"], "frame_id": transform["frame_id"],
+                    "row_coordinate": 0, "column": "total",
+                }],
+                "template": "加工结果 {wrong}", "mode": "normal",
+            })).data
+            assert mismatched["numbers"][0]["source"] == "llm"
+            assert mismatched["numbers"][0]["source_gap"] == {
+                "field": "raw_value", "kind": "value_mismatch",
+            }
+            assert "不负责其数据准确性" in mismatched["text"]
+            assert mismatched["delivery_checks"]["delivery_verified"] is False
 
             strict = (await client.call_tool("render_number_delivery", {
                 "numbers": [{"raw_value": "999", "source": "llm"}],
@@ -160,7 +183,7 @@ def test_spec46_end_to_end_acceptance(model_yaml_path: Path, warehouse_db: Path,
         assert online.attributes["metrickite.traceability"] == "python_transform"
         assert online.attributes["metrickite.evidence_id"] == transform["evidence"]["evidence_id"]
         assert online.attributes["metrickite.answer_id"]
-        assert online.attributes["metrickite.delivery_verified"] is True
+        assert online.attributes["metrickite.delivery_verified"] is False
 
         observability.trace.get_current_span = lambda *args, **kwargs: offline
         async with Client(create_mcp_server(sessions_dir=sessions)) as client:
