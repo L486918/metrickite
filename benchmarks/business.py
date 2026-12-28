@@ -14,8 +14,9 @@ from time import perf_counter
 
 import duckdb
 import metrickite
-from metrickite import cli, confirmation, load_catalog
-from metrickite.reconciliation import data_version
+from metrickite import cli, load_catalog
+from metrickite.governance import confirmation
+from metrickite.governance.reconciliation import data_version
 
 from .automatic_modeling import IntegrityError, digest, source_version
 
@@ -69,7 +70,7 @@ class Trial:
     def command(self, *args, required=True, replay=False):
         self.verify()
         argv = list(map(str, args))
-        entry = {"module": "metrickite.confirmation" if replay else "metrickite.cli",
+        entry = {"module": "metrickite.governance.confirmation" if replay else "metrickite.cli",
                  "argv": argv, "model_sha256": self.sha}
         self.report["execution"].append(entry)
         start = perf_counter()
@@ -260,7 +261,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path, help="New private directory for snapshot, evidence and report")
-    parser.add_argument("--record", type=Path, help="Current metrickite.confirmation JSON, not a model")
+    parser.add_argument("--record", type=Path, help="Current metrickite.governance.confirmation JSON, not a model")
     parser.add_argument("--actor", choices=["host_agent", "human"])
     parser.add_argument("--clarifications", type=int, help="Number of clarifications answered")
     parser.add_argument("--manual-interventions", type=int, help="Number of manual interventions")

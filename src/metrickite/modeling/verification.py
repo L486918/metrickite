@@ -8,11 +8,11 @@ from typing import Any, Sequence
 import duckdb
 
 from metrickite.errors import ExecutionError
-from metrickite.modeling.profiler import (
-    _TableSpec,
-    _discover_sources,
-    _quote_ident,
+from metrickite.modeling.sources import (
+    TableSpec as _TableSpec,
+    discover_sources as _discover_sources,
     map_duckdb_to_ossie_type,
+    quote_ident as _quote_ident,
 )
 
 

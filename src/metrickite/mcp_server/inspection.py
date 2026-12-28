@@ -9,7 +9,8 @@ from typing import Any
 import duckdb
 
 from metrickite.errors import ExecutionError
-from metrickite.modeling.profiler import _discover_sources, profile_datasource
+from metrickite.modeling.profiler import profile_datasource
+from metrickite.modeling.sources import discover_sources as _discover_sources
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 
 

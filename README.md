@@ -1,12 +1,134 @@
 # MetricKite（溯鸢）
 
 > **让 AI Agent 理解业务指标，探索数据变化，追溯分析结论。**
+>
+> 一个基于 **Apache Ossie v0.3.0 确定性语义层**与**单元格级数字血缘**的**垂直 Data Agent（数据分析智能体）**。以本地可审计的 **Studio 工作台（`metrickite-studio`）** 为核心载体，同时通过 **标准 MCP Server（`metrickite-mcp`）** 和 **统一 CLI（`metrickite`）** 赋能外部 Coding Agent 与自动化治理流程。
 
-**MetricKite（溯鸢）** 是一个面向 OpenAI Codex 等 AI Coding Agent 的本地 Apache Ossie 语义层与 MCP 插件工具，支持从本地 DuckDB / Parquet / CSV 数据构建、校验并查询可复现的语义模型。
+---
 
-## 启动本地 Studio
+## 📖 目录
 
-Core CLI 和 MCP 仍可独立使用。需要在浏览器里问数、点开数字复核证据时，在项目根目录安装 Studio 可选依赖。已打包 Web 资源，运行时无需 Node.js。
+- [为什么需要垂直 Data Agent](#-为什么需要垂直-data-agent)
+- [核心能力与技术亮点](#-核心能力与技术亮点)
+- [仓库目录导航（一眼看懂每个文件夹）](#-仓库目录导航一眼看懂每个文件夹)
+- [分支说明](#-分支说明)
+- [快速开始](#-快速开始)
+  - [1. 启动本地垂直 Data Agent Studio（推荐）](#1-启动本地垂直-data-agent-studio推荐)
+  - [2. 作为 MCP Server / 插件接入 Codex 等外部 Agent](#2-作为-mcp-server--插件接入-codex-等外部-agent)
+  - [3. 常用 CLI 命令速查](#3-常用-cli-命令速查)
+- [学习路线与高频架构追问](#-学习路线与高频架构追问)
+- [开发、测试与构建](#-开发测试与构建)
+- [License](#-license)
+
+---
+
+## 🎯 为什么需要垂直 Data Agent？
+
+通用 Text-to-SQL Agent 在真实业务分析里往往卡在“看起来能跑通，但数字不敢交付”。MetricKite 的核心设计原则是：**让大模型做它擅长的语义路由与语言组织，让确定性内核做口径编译、代数归因与证据签发**。
+
+| 通用 Text-to-SQL 常见痛点 | MetricKite（溯鸢）的确定性解法 |
+| --- | --- |
+| **口径漂移**：同一个“GMV”在不同对话里被写出不同过滤条件 | 所有指标统一沉淀为 **Apache Ossie v0.3.0** YAML 语义模型，编译前强制通过 **5 道静态校验门禁** |
+| **JOIN 扇出（Fan-out）**：多事实表直连或非主键关联导致金额翻倍 | 禁止事实表直连；目标维表必须声明主键/唯一键覆盖；跨事实表派生指标按各自根表独立聚合后外连接对齐 |
+| **比率非法上卷**：对日均率/客单价/去重 UV 直接 `SUM` 或 `AVG` | 内建 `additivity`（`additive` / `semi_additive` / `non_additive`）与 `allowed_grains` / `min_grain` 护栏，拒绝非法跨层上卷 |
+| **大模型心算与数字幻觉**：回答中混入模型自己估算的差值、占比或排名 | **双层防幻觉数字交付**：正文每个业务数字必须绑定到 Parquet 帧坐标 `{token}`，未绑定裸数字会被扫描拦截并触发 `ModelRetry` 修正 |
+| **结论离线不可复查**：原库一更新或下线，历史报告就成“死账” | 每次查询落盘 **Parquet + `.meta.json` 冻结证据**（SQL + 口径快照 + SHA-256 哈希），支持离线点击任意单元格反查血缘 DAG，篡改直接返回 `HTTP 409` |
+
+> 📖 完整的架构设计原理、模块契约、数据库表结构、三条核心数据流与源码精读路线，请参阅 [**DEV_SPEC.md**](DEV_SPEC.md)。
+
+---
+
+## 🏗️ 核心能力与技术亮点
+
+### 核心服务一览（三服务解耦架构）
+
+| 服务入口 | 启动命令 | 技术栈 | 定位与职责 |
+| --- | --- | --- | --- |
+| **Studio Data Agent**（主体） | `metrickite-studio` 或 `metrickite studio` | FastAPI + PydanticAI + React 19 + SQLite WAL | 本地垂直 Data Agent 问数工作台：自然语言对话、可点击数字血缘抽屉、只读语义模型关系图与公式树、数据源绑定管理 |
+| **MCP Server** | `metrickite-mcp` 或 `metrickite serve` | FastMCP (`stdio`) + 零依赖 OTel API | 面向 Codex / Claude Desktop 等宿主 Agent 的 16 个标准化工具、分析 SOP Prompt 与离线只读资源，支持零配置待机热加载 |
+| **Core CLI** | `metrickite` | Python 3.11+ + argparse | 覆盖探查（`profile`）、关系校验（`verify-relationship`）、建模脚手架（`scaffold`）、校验（`validate`）、审计对账（`audit` / `reconcile`）、查询（`query`）与离线读帧（`frame`） |
+
+### 七大技术亮点
+
+1. **🛡️ 双层防幻觉数字交付护栏**：`StudioAnswer` 强制要求正文中的业务数字使用唯一 `{token}` 占位符并绑定到 `(frame_id, row, column)`；`resolve_answer()` 二次扫描正文与 `caveats` 拦截裸数字，支持“严格核验（`strict`，自动触发 `ModelRetry` 纠偏）”与“直接标注（`normal`，醒目标黄降级）”双模式。
+2. **🔒 Apache Ossie v0.3.0 五道静态门禁**：`semantic/gates.py` 串联 Schema 与唯一性校验、引用完整性、星型/雪花无环与主键覆盖、SQLGlot AST 预解析、Kahn DAG 拓扑排序，把错误拦在执行 SQL 之前。
+3. **📊 确定性对比与对称 Rate/Mix 归因**：`analysis/operators.py` 内建期间外连接对齐与加性贡献 / 对称 Rate/Mix + Entry/Exit 拆解算子，严格区分“缺行”与“空值”，保证归因可对账。
+4. **🧬 SHA-256 单元格级离线数字血缘**：每次执行把结果帧保存为 Parquet，元数据记录 `compiled_sql`、`business_scope`、`content_hash`、`metadata_hash`、`evidence_id` 与父帧血缘 `parent_frame_ids`。即使原模型和数据库下线，也能在 Studio 或 MCP 中离线逐单元格复查。
+5. **🔌 可插拔 LLM 工厂与清晰分层**：`metrickite_studio/agent/llm.py` 统一封装 DeepSeek（含禁用思考模式配置）与任意 OpenAI 兼容网关，支持 `.env` 优先覆盖残留环境变量与可选 IPv4 传输。
+6. **🔍 自动探查建模 + 独立对账治理闭环**：`modeling/` 只读探查 DuckDB/Parquet/CSV/JSON 的主键、外键、时间分区与枚举状态，生成严格合规的 Ossie 草稿；`governance/` 支持人工确认记录重放（`confirmation`）与独立 SQL 全量基准对账（`audit` / `reconcile`）。
+7. **🧪 零 API Key 三层测试金字塔**：`tests/unit/`、`tests/integration/`、`tests/e2e/` 分层覆盖，Studio 使用 PydanticAI `FunctionModel` 离线驱动真实 Core、DuckDB、SQLite 与 SSE 链路；Core-only 安装无需 Studio 依赖即可通过全部内核测试。
+
+---
+
+## 🧭 仓库目录导航（一眼看懂每个文件夹）
+
+重构后的仓库把**核心引擎（`metrickite`）**、**垂直 Data Agent 服务（`metrickite_studio`）**、**前端工作台（`web/`）**与**三层测试（`tests/`）**完全拆开，依赖严格单向流动：
+
+```text
+metrickite/
+├── src/
+│   ├── metrickite/              # 【内核 + MCP + CLI】确定性语义引擎、建模、治理与工具服务
+│   │   ├── workspace.py         # 公共工作区自动发现与文件路径工具（供 Studio 与 MCP 共用）
+│   │   ├── errors.py            # 统一结构化异常（带 code / candidates / repair_hint）
+│   │   ├── semantic/            # Apache Ossie v0.3.0 模型解析、5 道静态门禁（gates.py）与编译目录
+│   │   ├── compiler/            # MetricQuery 契约、QueryPlanner 护栏规划器、SQLGlot SQL 构建器
+│   │   ├── analysis/            # 确定性统计归因算子（期间对比、加性贡献、Rate/Mix 拆解）
+│   │   ├── runtime/             # DuckDB 执行器、Parquet SessionStore、多帧工作流、数字证据与受控 Python 转换
+│   │   ├── modeling/            # 只读数据探查（数据源/SQL 线索/外键打分/澄清问题）、验证与 YAML 脚手架
+│   │   ├── governance/          # 治理闭环：共享 Schema（models.py）、业务审计、独立基准对账与确认重放
+│   │   ├── observability/       # 零依赖 OpenTelemetry Span 增强（spans.py）与可选 OTLP 导出（otlp.py）
+│   │   ├── mcp_server/          # FastMCP 服务适配器：状态管理、5 组工具模块（tools/）与只读资源
+│   │   └── cli/                 # 统一 CLI 适配器：参数解析（parser.py）与子命令分发（commands.py）
+│   │
+│   └── metrickite_studio/       # 【垂直 Data Agent 服务】独立可启动的本地 Web 智能体（metrickite-studio）
+│       ├── __main__.py          # 独立启动入口（metrickite-studio / python -m metrickite_studio）
+│       ├── app.py               # FastAPI 应用工厂、lifespan 与静态资源挂载
+│       ├── agent/               # Data Agent 核心：LLM 工厂、双层防幻觉护栏、历史清洗、Trace 追踪与运行器
+│       ├── dal/                 # 本地 SQLite WAL 仓储（数据源绑定、会话、消息与 trace_steps）
+│       ├── services/            # 无框架业务服务：工作区快照、数据源校验、只读模型投影、离线血缘与 SSE 流
+│       ├── api/                 # FastAPI 传输层：依赖注入、本地来源防护与 5 个路由模块
+│       └── static/              # Vite 生产构建产物（运行时无需 Node.js）
+│
+├── web/                         # 【前端源码】React 19 + TypeScript + Tailwind v4 + Vite
+│   └── src/
+│       ├── types/studio.ts      # 共享 TypeScript 契约类型
+│       ├── api/client.ts        # REST 请求与 SSE 流式问数客户端
+│       ├── common/              # Icon 与 Sidebar 等通用组件
+│       ├── features/            # 按业务页面拆分：chat / lineage / catalog / sources
+│       └── styles/              # style.css 与 review.css
+│
+├── tests/                       # 【三层测试金字塔】
+│   ├── fixtures/                # 合成电商数仓、纯 Ossie 模型与 Studio 离线测试辅助工具
+│   ├── unit/                    # 单元测试（含 unit/studio/）
+│   ├── integration/             # 集成测试（含 integration/studio/）
+│   └── e2e/                     # 端到端测试（含 e2e/studio/）
+│
+├── benchmarks/                  # 离线评测基准（P0 关系发现、自动建模与业务对账基准）
+├── skills/                      # 给 Coding Agent 使用的建模与分析 Skill 源文件
+├── plugins/metrickite/          # 原生 Codex 插件包（skills/ 与源目录保持逐字节一致）
+├── .agents/plugins/             # 本地插件市场索引
+├── agent-install.md             # 面向 Coding Agent 的自动安装指引
+├── DEV_SPEC.md                  # 深度架构设计与开发规格说明书
+└── pyproject.toml               # uv / Hatchling 打包配置与 3 个命令入口定义
+```
+
+---
+
+## 📂 分支说明
+
+| 分支 | 用途 |
+| --- | --- |
+| `main` | 稳定的核心基线分支，已与 `dev` 对齐 |
+| `dev` | 历史开发集成分支 |
+| `refactor` | 当前重构分支（独立 worktree）：围绕垂直 Data Agent 主体完成内核/治理/服务/前端/测试分层重组，**不新增功能**，并补齐完整 `README.md` 与 `DEV_SPEC.md` |
+
+---
+
+## 🚀 快速开始
+
+### 1. 启动本地垂直 Data Agent Studio（推荐）
+
+运行时已内置打包好的 Web 前端资源，**无需 Node.js**。环境要求：**Python >= 3.11** 与 **[`uv`](https://docs.astral.sh/uv/)**。
 
 ```bash
 uv sync --extra studio
@@ -14,150 +136,56 @@ cp -n .env.example .env
 chmod 600 .env
 ```
 
-打开启动目录的 `.env`，在 `OPENAI_API_KEY=` 后填入自己的 [DeepSeek API 密钥](https://platform.deepseek.com/api_keys)。模板已配置 [DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/) 和 `deepseek-flash`。请勿分享或提交 `.env`。
+编辑启动目录的 `.env`，在 `OPENAI_API_KEY=` 后填入你的 [DeepSeek API 密钥](https://platform.deepseek.com/api_keys)（模板默认配置 `deepseek-flash` 与 `https://api.deepseek.com`）。请勿分享或提交 `.env`。
 
 ```bash
+# 方式 A：通过独立服务命令启动（推荐）
+uv run --extra studio metrickite-studio
+
+# 方式 B：通过统一 CLI 启动
 uv run --extra studio metrickite studio
 ```
 
-也可在虚拟环境执行 `pip install '.[studio]'`，随后直接运行 `metrickite studio`。访问 [本地 Studio](http://127.0.0.1:8765)，用 `--port` 更换端口。启动仅监听本机。数据源配置、对话和执行步骤保存在启动目录下的 `.metrickite/studio.db`。提问时，模型网关会收到问题、近期对话和调用工具返回的指标信息、结果预览等内容，请使用获准处理这些数据的服务。
+访问 `http://127.0.0.1:8765`（可用 `--port` 更换端口）。服务仅监听本机回环地址，数据源绑定、对话记录与工具追踪存储在启动目录的 `.metrickite/studio.db`，结果帧存储在 `.metrickite/sessions/`。
 
-### 在页面配置数据源
+#### 配置数据源与体验核心流程
 
-1. 无需预先指定数据集。打开侧栏的[数据源](http://127.0.0.1:8765/#sources)，点击“添加数据源”，填写名称，选择本地 `.duckdb` 数据库和对应的 Apache Ossie 语义模型（`.yaml` 或 `.yml`）。浏览器可列出启动目录内的文件，也可以直接填绝对路径、相对路径或以 `~/` 开头的路径。
-2. 点击“测试连接”，Studio 会在本机只读打开数据库、加载模型并检查它引用的表和视图。测试无需大模型密钥，不执行指标查询。点击“保存并使用”也会执行这些检查。
-3. 在输入框左下角切换数据源，语义模型随之切换。历史会话保留原来的数据源关联，切回对应数据源即可继续。移除配置会保留数据库、YAML 和历史会话。
-4. 从同一目录无参数启动会恢复上次选择。也可使用 `metrickite studio --model tests/fixtures/commerce_warehouse.yaml --db warehouse.duckdb` 显式选择已有的示例文件。有效的 DuckDB 与单文件 YAML 组合会自动加入列表。
+1. **添加数据源**：打开左侧「数据源」页面（`#sources`），填写名称，选择本地 `.duckdb` 数据库与对应的 Apache Ossie YAML 模型（`.yaml` / `.yml`）。
+2. **只读连接检查**：点击「测试连接」会只读打开 DuckDB、校验模型引用的表和视图（无需 LLM 密钥、不执行指标查询）。
+3. **问数与血缘复核**：回到会话页提问，正式回答支持内联可点击数字绑定（`{token}`）与确定性验证表格；点击任意数字或「技术 & Trace」即可展开单元格公式、父帧血缘树、冻结 SQL 与 SHA-256 哈希校验状态。
+4. **只读语义模型视图**：打开「语义模型」页面（`#model`），查看表间关系图、主键与时间策略、指标公式依赖树及静态校验/业务验收状态。
+5. **切换其他模型网关**：在 `.env` 中同步修改 `OPENAI_BASE_URL`（填根地址，不要带 `/chat/completions`）、`METRICKITE_STUDIO_MODEL` 和 `OPENAI_API_KEY`。
 
-### 配置与使用说明
+> **提示**：命令行参数优先于环境变量 `METRICKITE_MODEL_PATH`、`METRICKITE_DB_PATH`、`METRICKITE_SESSIONS_DIR`。如需离线回溯历史对话，保留 `.metrickite/studio.db` 与 `.metrickite/sessions/` 即可，无需原数据库在线。
 
-- Studio 每次提问时优先读取进程环境变量，未设置时回退到启动目录的 `.env`。离线查看历史和语义模型无需密钥。
-- 切换到其他支持工具调用的 OpenAI 兼容服务时，同时修改 `OPENAI_BASE_URL`、`METRICKITE_STUDIO_MODEL` 和 `OPENAI_API_KEY`。地址填写服务提供的 API 根地址，SDK 会自动追加 `/chat/completions`。
-- 对话失败时，在回答、Trace 和启动终端查看错误类型和排查提示。
-- 命令行参数优先于 `METRICKITE_MODEL_PATH`、`METRICKITE_DB_PATH`、`METRICKITE_SESSIONS_DIR`。显式提供模型或数据库路径时优先使用启动配置。首次启动未指定路径时，依次查找 `metrickite/model.yaml`、`models/model.yaml`、`model.yaml`。数据库优先使用 `warehouse.duckdb`，其次使用当前目录唯一的 DuckDB 文件，否则使用内存模式。`--db` 也接受本地 Parquet、CSV、JSON 或目录。
-- 在模型或数据库下线后，从原目录启动，打开历史对话，点击数字查看冻结口径、明细与 SQL。保留 SQLite 和 `.metrickite/sessions/`（可用 `--sessions-dir` 指定），单独复制对话库无法恢复 Parquet 和证据。修改 YAML 后可用侧栏底部的刷新按钮重新加载工作区。
-- 正式回答支持内联可点击数字绑定（`template` + `bindings`）以及由保存帧直接渲染的验证表格（`tables`，支持 `ranked=true` 降序排行）。
-- “严格核验”会对未绑定的业务数字请求一次修正，仍未核实的数字单独标黄并显示降级提示。“直接标注”跳过修正。两种模式都会拦截无效证据引用。点击“技术 & Trace”查看单元格、派生链、哈希和本轮执行步骤。
+### 2. 作为 MCP Server / 插件接入 Codex 等外部 Agent
 
-### 只读核对语义模型
-
-打开“语义模型”，在主体关系图中点击表查看主键、时间策略、关联键与字段。在指标公式树中选择根指标，点击依赖节点查看表达式、单位、可加性与来源。编辑本地 YAML 后点击“刷新 YAML”。服务只会重载文件，不会写回模型。
-
-静态校验和业务验收状态直接由 Core `audit_model` 计算并分别显示。未声明验收范围或未完成独立对账时，不会标为已验收。
-
-### 开发与验证
-
-`uv run pytest -q` 验证默认安装，`uv run --extra studio pytest -q` 同时运行离线 Studio 测试。测试使用合成 DuckDB、真实 Core 和 PydanticAI FunctionModel，覆盖单帧、多帧、同比、贡献、重试和离线校验。可用 `uv run metrickite validate tests/fixtures/commerce_warehouse.yaml` 单独校验模型。
-
-前端开发时在 `web/` 运行 `npm ci` 和 `npm run dev`，开发服务器将 API 请求转到本机 8765 端口。修改后执行 `npm run build` 完成类型检查和生产构建，并一并提交 `src/metrickite_studio/static/` 下的生成文件。
-
-## 在 Codex 中安装与使用
-
-环境要求：**Python >= 3.11** 与 **[`uv`](https://docs.astral.sh/uv/)**。
-
-### 方式一：一句话让 Codex 自动安装（推荐）
-
-直接把下面这句话发给 Codex：
+#### 方式一：一句话让 Codex 自动安装
 
 > `Install MetricKite by following https://raw.githubusercontent.com/L486918/metrickite/main/agent-install.md`
 
-Codex 会按 [`agent-install.md`](agent-install.md) 自动完成 CLI/MCP 工具安装、Skills 配置以及 `~/.codex/config.toml` 写入（零环境变量即可启动）。
-
-### 方式二：作为 Codex 插件目录使用
-
-仓库已内置原生 Codex 插件清单与市场索引：
-
-- Marketplace 索引：[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
-- 插件包目录：[`plugins/metrickite/`](plugins/metrickite/.codex-plugin/plugin.json)（内含 `.codex-plugin/plugin.json`、`.mcp.json` 与 `skills/`）
-
-先安装全局工具命令：
+#### 方式二：手动安装命令与配置
 
 ```bash
-# 本地克隆后安装
 uv tool install --force .
-
-# 或直接从 GitHub 安装
-uv tool install --force --from git+https://github.com/L486918/metrickite.git metrickite
 ```
 
-然后在支持本地插件市场的 Codex 客户端中添加本仓库目录并启用 `metrickite` 插件；若需手动配置 MCP，只需在 `~/.codex/config.toml` 中加入：
+在 `~/.codex/config.toml` 中加入：
 
 ```toml
 [mcp_servers.metrickite]
 command = "metrickite-mcp"
 ```
 
-> `metrickite-mcp` 支持零配置待机启动，自动识别当前目录下的 `metrickite/model.yaml`（或 `models/model.yaml` / `model.yaml`），也可在对话中通过 `load_workspace` 工具热加载任意模型与数据源（仅查 Parquet / CSV 时传 `":memory:"`）。
+`metrickite-mcp` 支持零配置待机启动，自动探测当前目录下的 `metrickite/model.yaml`（或 `models/model.yaml` / `model.yaml`），也可在对话中通过 `load_workspace` 热加载任意模型与数据源。仓库同时内置原生插件包 [`plugins/metrickite/`](plugins/metrickite/.codex-plugin/plugin.json) 与独立技能 [`skills/`](skills/)（`$metrickite-model` 与 `$metrickite-analyze`）。
 
-### 开始对话
-
-进入任意数据目录并启动 `codex`：
-
-- **从数据构建语义模型**（`$metrickite-model`）：
-  > `帮我给当前目录的数据建一个语义模型`
-- **指标查询与波动排查**（`$metrickite-analyze`）：
-  > `帮我分析最近指标波动的原因`
-
-### 手动安装 Skills（可选）
-
-如果未使用插件市场，可手动将 [`skills/`](skills/) 复制到 Codex 目录：
-
-```bash
-# 用户级（全局生效）
-mkdir -p ~/.codex/skills
-cp -r skills/metrickite-model skills/metrickite-analyze ~/.codex/skills/
-
-# 或项目级（仅当前项目生效）
-mkdir -p <your-project>/.agents/skills
-cp -r skills/metrickite-model skills/metrickite-analyze <your-project>/.agents/skills/
-```
-
-## 其他 MCP 客户端（可选）
-
-可通过 CLI 一键生成 `mcpServers` JSON 配置：
+其他 MCP 客户端可使用 CLI 生成配置片段：
 
 ```bash
 metrickite mcp-config --model /path/to/model.yaml --db /path/to/data.duckdb
-# 仅查 Parquet / CSV 文件时：
-metrickite mcp-config --model /path/to/model.yaml --db :memory:
 ```
 
-> **提示**：在 macOS 桌面客户端中，若 GUI 环境未继承终端 `PATH` 导致找不到 `metrickite-mcp` 或 `uv`，请运行 `which metrickite-mcp` / `which uv` 并填入绝对路径。
-
-## 离线口径复核与可选 OpenTelemetry 埋点
-
-MetricKite 不在插件内自建 Tracing 数据库或 Web UI；会话级对话与工具调用轨迹直接由宿主侧的 Langfuse / 可观测平台采集，MetricKite 专注保存确定性的领域证据（Parquet 结果帧 + 冻结 SQL + 指标口径）：
-
-- **`inspect_session(session_id, frame_id)` 离线复核**：即使原模型和数据库已下线（或处于待机模式），也能读取 `.meta.json` 返回当时冻结的 `compiled_sql`、`business_scope`（指标定义、公式、依赖、过滤与时间口径）、`catalog_version` 与截断标志（`frame_complete` / `limit_truncated`）。
-- **结论末尾数据凭证**：内置 SOP 与 `metrickite-analyze` Skill 约定正式结论末尾附带 `session_id`、`frame_id`、指标、`catalog_version` 与截断标记，方便分析师和工程师在 Langfuse 或本地离线核查。
-- **零依赖 OTel 埋点**：`src/metrickite/observability.py` 复用 FastMCP 自带的 `opentelemetry-api`（未配置 SDK 时为 No-Op）。配置 OTel/Langfuse 导出器后，会自动在工具 Span 上附加 `metrickite.*` 属性并记录 `metrickite.duckdb_query` 子 Span（含 `compiled_sql` 与 `db.statement`；设为 `METRICKITE_OTEL_RECORD_SQL=0` 可关闭 SQL 文本上报）。
-
-## 通过 MCP 读取已保存的结果
-
-`get_frame` 从当前 `--sessions-dir` 或 `METRICKITE_SESSIONS_DIR` 读取 Parquet。即使原模型和数据库离线，也能用 `session_id` 和 `frame_id` 读取。切换工作空间后可传回上次返回的 `store_id`，目录不一致时工具会拒绝读取。
-
-- 默认预览 50 行。传入 `delivery_mode="full"` 请求整帧，用 `delivery_mode="page", page_size=100` 分页，或用 `delivery_mode="export"` 将筛选结果导出为当前 Session 目录下的受控本地 CSV（`exports/<frame_id>_<hash8>.csv`）。每次 JSON 返回最多 1,000 行，紧凑 JSON 上限为 1 MiB。若单行超出预算，请减少投影列。
-- 有 `next_cursor` 时将它传给下一次请求的 `cursor`，保持筛选、排序、投影和格式不变。文件或条件变化会使旧游标失效。排序键完全相同的行按原始存储顺序返回。
-- `format="raw"` 用字符串保留 Decimal 精度和末尾零。`format="display"` 默认将浮点和 Decimal 列按千分位、两位小数展示，也可用 `amount_columns` 指定金额列。筛选和排序均使用原值。
-
-以下请求按销售额原值降序读取历史结果。筛选条件采用与 `query_metrics` 相同的 `field`、`op`、`value` 结构，多条条件须同时满足。
-
-```json
-{
-  "session_id": "analysis",
-  "frame_id": "f_001",
-  "delivery_mode": "full",
-  "columns": ["dim_store.city", "gross_sales"],
-  "filters": [{"field": "gross_sales", "op": ">", "value": 0}],
-  "order_by": [{"field": "gross_sales", "direction": "desc", "nulls": "last"}],
-  "format": "display",
-  "amount_columns": ["gross_sales"]
-}
-```
-
-`row_count`、`matched_row_count` 和 `returned_row_count` 分别表示保存行数、匹配行数和本次返回行数。`selection_complete` 表示本次是否包含全部匹配行。`result_complete` 只有在本次返回全部已保存行列且原查询完整时才为真。原查询被截断时，即使读完所有分页，`frame_complete` 仍为假。历史记录缺少完整性证据时保留 `null`。
-
-## 常用 CLI 命令速查
+### 3. 常用 CLI 命令速查
 
 ```bash
 metrickite info
@@ -167,20 +195,54 @@ metrickite scaffold <data_path> --output metrickite/model.yaml
 metrickite validate metrickite/model.yaml
 metrickite explain --model metrickite/model.yaml --metrics <m1>,<m2> --dimensions <dim.col>
 metrickite query --model metrickite/model.yaml --db <db_or_:memory:> --metrics <m1>,<m2> --dimensions <dim.col>
-metrickite mcp-config --model metrickite/model.yaml --db <db_or_:memory:>
-metrickite serve --model metrickite/model.yaml --db <db_or_:memory:>
+metrickite frame --session-id <sid> --frame-id <fid>
+metrickite audit --model metrickite/model.yaml --scope scope.json --db <data_path>
+metrickite reconcile --model metrickite/model.yaml --scope scope.json --db <data_path> --baseline baseline.json
+python -m metrickite.governance.confirmation --help
 ```
 
-`explain` 和 `query` 共用路径和排序参数。以下示例采用电商测试库的字段和关系名，按收货城市统计销售额最高的 10 个地区。金额相同时按地区名称升序排列。
+---
+
+## 📚 学习路线与高频架构追问
+
+如果你想通过本项目系统学习**垂直 Data Agent + 确定性语义层**的工程设计，建议按以下顺序阅读代码（详见 [DEV_SPEC.md 第 6 章](DEV_SPEC.md#6-架构重构演进对照与源码学习路线)）：
+
+1. **先看契约与门禁**：`src/metrickite/semantic/schema.py` → `gates.py` → `validator.py`（理解 5 道静态校验怎么拦住错误口径与 JOIN 扇出）
+2. **再看编译与执行**：`src/metrickite/compiler/planner.py` → `sql_builder.py` → `runtime/engine.py` → `runtime/workflows.py`
+3. **看证据与血缘**：`src/metrickite/runtime/session.py` → `evidence.py` → `derived_lineage.py`
+4. **看垂直 Data Agent**：`src/metrickite_studio/agent/llm.py` → `runner.py` → `guardrails.py` → `tracing.py`
+5. **看服务边界与 UI**：`src/metrickite_studio/services/` → `api/routes/` → `web/src/features/`
+
+### 面试/评审高频追问速览
+
+- **Q：为什么不直接让 LLM 写 SQL，而要多一层 Apache Ossie 语义层？**
+  A：LLM 直接写 SQL 容易出现业务口径不一致、多表扇出重复聚合、比率指标错误加总。把指标、时间策略和合法关联固化进 YAML 并经 5 道门禁编译，可以让 SQL 生成完全确定、可静态检查、可对账。
+- **Q：你们是怎么防止 LLM 在最终回答里“编数字”或心算出错的？**
+  A：Studio Agent 输出的不是纯文本，而是带 `{token}` 占位符和单元格坐标 bindings 的 `StudioAnswer`。`resolve_answer()` 会先校验每条引用和父帧哈希，再用正则扫描正文和 `caveats` 中未绑定的裸数字；严格模式下触发 `ModelRetry` 让模型重做，仍未绑定则标黄降级并提示来源为大模型。
+- **Q：为什么 Studio 服务不能反向依赖 `mcp_server`？**
+  A：因为 `mcp_server` 和 `metrickite_studio` 是并列的上层服务适配器，都应该依赖下层的 `metrickite` 内核（如 `workspace.py`、`runtime/`、`governance/`）。重构前 Studio 从 `mcp_server.server` 导入默认路径发现函数，属于依赖倒置；重构后统一收敛到 `metrickite.workspace`。
+
+---
+
+## 🧪 开发、测试与构建
 
 ```bash
-args=(--model model.yaml --metrics total_gross_amount --dimensions dim_cities.region
-      --explicit-paths '{"fct_orders->dim_cities":["fct_orders_shipping_city_id_to_dim_cities"]}'
-      --order-by '[{"field":"total_gross_amount","direction":"desc"},{"field":"dim_cities.region","direction":"asc"}]'
-      --limit 10)
-metrickite explain "${args[@]}"
-metrickite query "${args[@]}" --db ecommerce.duckdb
+# 仅验证 Core（无需 Studio 可选依赖，对齐 CI test job）
+uv sync --locked && uv run --locked pytest -q
+
+# 运行全部三层测试（Core + Studio，全部离线、无需外部 LLM Key）
+uv sync --locked --extra studio && uv run --locked --extra studio pytest -v
+
+# 按测试金字塔分层执行
+uv run --extra studio pytest tests/unit -q
+uv run --extra studio pytest tests/integration -q
+uv run --extra studio pytest tests/e2e -q
+
+# 前端类型检查与生产构建（输出到 src/metrickite_studio/static/）
+cd web && npm ci && npm run build
 ```
+
+---
 
 ## License
 

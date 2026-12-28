@@ -21,7 +21,7 @@ description: >
 
 ```bash
 metrickite info
-"$MK_PYTHON" -m metrickite.confirmation --help
+"$MK_PYTHON" -m metrickite.governance.confirmation --help
 RUN=$(mktemp -d)
 metrickite profile "$SOURCE" --output "$RUN/profile.json"
 metrickite scaffold "$SOURCE" --output "$RUN/draft.yaml"
@@ -106,7 +106,7 @@ metrickite verify-relationship "$SOURCE" \
 - 下例默认由用户确认。宿主独立作出选择时给重放命令加 `--actor host_agent`，检查报告中的 `actor`，不要把宿主的判断写成用户答复。
 
 ```bash
-"$MK_PYTHON" -m metrickite.confirmation --draft "$RUN/draft.yaml" \
+"$MK_PYTHON" -m metrickite.governance.confirmation --draft "$RUN/draft.yaml" \
   --record "$RUN/decisions.json" --source "$SOURCE" \
   --output "$RUN/candidate.yaml" > "$RUN/replay.json"
 metrickite validate "$RUN/candidate.yaml" > "$RUN/candidate-validation.json"
@@ -161,7 +161,7 @@ metrickite audit --help | grep -F -- '--baseline'
 "$MK_PYTHON" - "$RUN" "$SOURCE" <<'PY'
 import json, sys
 from pathlib import Path
-from metrickite.reconciliation import data_version
+from metrickite.governance.reconciliation import data_version
 
 run = Path(sys.argv[1])
 def read(name):

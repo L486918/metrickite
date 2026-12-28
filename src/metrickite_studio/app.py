@@ -1,21 +1,19 @@
-"""Local-only FastAPI application entrypoint."""
+"""Local-only FastAPI application factory for MetricKite Studio."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .db import StudioDB
-from .deps import get_sources, get_workspace
-from .routes import catalog, lineage, sources, threads
-from .sources import SourceError, Sources
-from .workspace import Workspace
+from metrickite_studio.api.routes import catalog, lineage, sources, threads, workspace
+from metrickite_studio.dal import StudioDB
+from metrickite_studio.services.sources import SourceError, Sources
 
 
 def create_app(
@@ -44,28 +42,15 @@ def create_app(
     app.state.active = set()
     app.state.model = agent_model
 
+    app.include_router(workspace.router)
     app.include_router(threads.router)
     app.include_router(lineage.router)
     app.include_router(catalog.router)
     app.include_router(sources.router)
 
     @app.exception_handler(SourceError)
-    async def source_error(_request, exc: SourceError):
+    def source_error(_request, exc: SourceError):
         return JSONResponse({"detail": str(exc)}, status_code=exc.status)
-
-    @app.get("/api/health")
-    async def health() -> dict[str, bool]:
-        return {"ok": True}
-
-    @app.get("/api/workspace")
-    async def workspace(ws: Annotated[Workspace, Depends(get_workspace)]) -> dict[str, Any]:
-        return ws.status()
-
-    @app.post("/api/workspace/reload")
-    async def reload_status(
-        manager: Annotated[Sources, Depends(get_sources)],
-    ) -> dict[str, Any]:
-        return (await manager.reload()).status()
 
     static = Path(__file__).with_name("static")
     if (static / "index.html").is_file():

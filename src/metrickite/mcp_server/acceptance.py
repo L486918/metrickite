@@ -10,7 +10,7 @@ from typing import Any
 import duckdb
 from pydantic import ValidationError
 
-from metrickite import audit, reconciliation
+from metrickite.governance import audit, reconciliation
 from metrickite.errors import SemanticEngineError
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 

@@ -1,7 +1,8 @@
-"""Shared pytest fixtures for MetricKite (溯鸢) tests."""
+"""Shared pytest fixtures and optional Studio collection guard for MetricKite (溯鸢)."""
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 import sys
 
@@ -13,6 +14,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from tests.fixtures.builders import build_commerce_warehouse
+
+_STUDIO_AVAILABLE = all(
+    find_spec(name) is not None for name in ("fastapi", "aiosqlite", "pydantic_ai")
+)
+
+
+def pytest_ignore_collect(collection_path: Path) -> bool:
+    """Skip Studio test packages when optional ``studio`` dependencies are not installed."""
+    return (not _STUDIO_AVAILABLE) and ("studio" in collection_path.parts)
 
 
 @pytest.fixture(scope="session")

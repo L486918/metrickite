@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 from metrickite.runtime.executor import to_json_scalar
 
-from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
+from metrickite.modeling.sources import SUPPORTED_FILE_SUFFIXES as _SUPPORTED_FILE_SUFFIXES
 
 
 UNKNOWN_DATA_VERSION = "unknown"

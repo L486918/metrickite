@@ -18,7 +18,7 @@ uv tool install --force .
 MK_PYTHON="$(uv tool dir)/metrickite/bin/python"
 command -v metrickite
 command -v metrickite-mcp
-"$MK_PYTHON" -m metrickite.confirmation --help
+"$MK_PYTHON" -m metrickite.governance.confirmation --help
 ```
 
 开发仓库已安装项目依赖时也可直接使用 `.venv/bin/python` 和同目录下的命令。若解释器或辅助模块缺失，核对安装目录和版本，先解决工具不一致再继续。不要向用户数据目录复制引擎源码。
@@ -56,7 +56,7 @@ metrickite-mcp --help
 metrickite verify-relationship --help
 metrickite audit --help
 metrickite frame --help
-"$MK_PYTHON" -m metrickite.confirmation --help
+"$MK_PYTHON" -m metrickite.governance.confirmation --help
 ```
 
 检查退出状态和 `info` 的 `engine` 字段。确认重放支持 `--draft`、`--record`、`--output` 和 `--source`，完整业务复审还需要 `audit --baseline`。确认客户端能发现 `$metrickite-model` 和 `$metrickite-analyze`。在空目录中启动 MCP 可停留在待机状态，读取 `metrickite://capabilities` 核对实际工具。已自动加载工作区时核对模型版本。安装验证无需访问用户数据或替换工作区模型。

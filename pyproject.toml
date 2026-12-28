@@ -36,6 +36,7 @@ dev = [
 [project.scripts]
 metrickite = "metrickite.cli:main"
 metrickite-mcp = "metrickite.mcp_server.server:main"
+metrickite-studio = "metrickite_studio.__main__:main"
 
 [build-system]
 requires = ["hatchling"]
