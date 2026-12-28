@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -30,6 +31,14 @@ class OrderClause(BaseModel):
     field: str = Field(min_length=1)
     direction: Literal["asc", "desc"] = "asc"
     nulls: Literal["first", "last"] = "last"
+
+
+def dump_clauses(clauses: Sequence[BaseModel] | None) -> list[dict[str, Any]] | None:
+    """Serialize typed query clause models to the engine's JSON-compatible dict contract."""
+    return None if clauses is None else [clause.model_dump() for clause in clauses]
+
+
+dump_order = dump_clauses
 
 
 class MetricQuery(BaseModel):

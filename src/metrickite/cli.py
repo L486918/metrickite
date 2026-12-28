@@ -513,6 +513,12 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--sessions-dir", help="Directory for persisted session frames.")
     serve_parser.add_argument("--name", help="MCP server name announced during handshake.")
 
+    studio = subparsers.add_parser("studio", help="Start the optional local Studio web app.")
+    studio.add_argument("--model", help="Ossie YAML file or directory.")
+    studio.add_argument("--db", help="DuckDB database or local data source.")
+    studio.add_argument("--sessions-dir", help="Core session storage directory.")
+    studio.add_argument("--port", type=int, default=8765)
+
     return parser
 
 
@@ -558,6 +564,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             sessions_dir=args.sessions_dir,
             name=args.name,
         )
+    if args.command == "studio":
+        try:
+            from metrickite_studio.app import serve
+        except ModuleNotFoundError as exc:
+            parser.error(f"Studio requires metrickite[studio] (missing {exc.name}). Run uv sync --extra studio.")
+        serve(args)
+        return 0
     if args.command == "serve":
         run_mcp_server(
             model_path=args.model,

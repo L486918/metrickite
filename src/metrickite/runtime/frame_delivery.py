@@ -54,6 +54,9 @@ def _display(item: dict[str, Any], cell: dict[str, Any]) -> Any:
     return f"{sign}{value:,.2f}{suffix}"
 
 
+format_cell_display = _display
+
+
 def render_frame_delivery(
     store: SessionStore,
     *,

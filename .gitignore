@@ -1,4 +1,7 @@
 .venv/
+.env
+.env.*
+!.env.example
 __pycache__/
 *.py[cod]
 *$py.class
@@ -17,3 +20,5 @@ models/
 *.duckdb
 *.duckdb.wal
 .DS_Store
+
+node_modules/

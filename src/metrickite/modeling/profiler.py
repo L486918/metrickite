@@ -23,6 +23,7 @@ from metrickite.runtime.executor import df_to_json_records, to_json_scalar
 
 
 _SUPPORTED_FILE_SUFFIXES = frozenset({".parquet", ".csv", ".json"})
+SUPPORTED_FILE_SUFFIXES = _SUPPORTED_FILE_SUFFIXES
 
 _STRING_PARTITION_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
     (

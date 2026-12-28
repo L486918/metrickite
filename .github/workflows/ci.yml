@@ -35,3 +35,21 @@ jobs:
 
       - name: Run test suite
         run: uv run pytest -v
+
+  studio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Typecheck and build Studio
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Check Core and Studio together without external model calls
+        run: uv run --locked --extra studio pytest -q

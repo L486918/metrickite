@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
-from typing import Any, Sequence
-
 from fastmcp import FastMCP
 
+from metrickite.compiler.query import OrderClause, dump_order
 from metrickite.errors import SemanticEngineError
 from metrickite.mcp_server import acceptance, discovery, inspection
 from metrickite.mcp_server.sop import render_analyst_sop
@@ -19,19 +20,19 @@ from metrickite.modeling.profiler import _SUPPORTED_FILE_SUFFIXES
 from metrickite.observability import observed_tool
 from metrickite.runtime.answer_delivery import render_number_answer, render_number_table
 from metrickite.runtime.delivery import frame_payload
-from metrickite.runtime.evidence import cell_evidence, evidence_gaps, metadata_payload
-from metrickite.runtime.evidence_report import export_evidence_report
+from metrickite.runtime.derived_lineage import python_transform_cell_calculations
 from metrickite.runtime.engine import (
-    AnalysisEngine,
     METRICKITE_CN_NAME,
     METRICKITE_VERSION,
     METRICKITE_VISION,
+    AnalysisEngine,
 )
+from metrickite.runtime.evidence import cell_evidence, evidence_gaps, metadata_payload
+from metrickite.runtime.evidence_report import export_evidence_report
 from metrickite.runtime.executor import DuckDBExecutor
-from metrickite.runtime.python_transform import AUTHORIZATION_TOKEN, execute_transform
-from metrickite.runtime.frame_reader import read_frame
 from metrickite.runtime.frame_delivery import render_frame_delivery
-from metrickite.runtime.derived_lineage import python_transform_cell_calculations
+from metrickite.runtime.frame_reader import read_frame
+from metrickite.runtime.python_transform import AUTHORIZATION_TOKEN, execute_transform
 from metrickite.runtime.session import SessionStore
 from metrickite.semantic.catalog import CompiledSemanticCatalog
 from metrickite.semantic.loader import load_catalog, load_catalog_from_yaml
@@ -69,6 +70,11 @@ def _resolve_sessions_dir(explicit: str | Path | None) -> Path:
     if env_val:
         return Path(env_val)
     return Path.cwd().resolve() / ".metrickite" / "sessions"
+
+
+discover_default_model = _discover_default_model
+discover_default_db = _discover_default_db
+resolve_sessions_dir = _resolve_sessions_dir
 
 
 def _no_model_error() -> dict[str, Any]:
@@ -324,7 +330,7 @@ def create_mcp_server(
         time_dimension: str | None = None,
         filters: list[dict[str, Any]] | None = None,
         having: list[dict[str, Any]] | None = None,
-        order_by: list[dict[str, Any]] | None = None,
+        order_by: list[OrderClause] | None = None,
         explicit_paths: dict[str, list[str]] | None = None,
         limit: int = 1000,
     ) -> dict[str, Any]:
@@ -341,7 +347,7 @@ def create_mcp_server(
             time_dimension=time_dimension,
             filters=filters,
             having=having,
-            order_by=order_by,
+            order_by=dump_order(order_by),
             explicit_paths=explicit_paths,
             limit=limit,
         )
@@ -356,7 +362,7 @@ def create_mcp_server(
         time_dimension: str | None = None,
         filters: list[dict[str, Any]] | None = None,
         having: list[dict[str, Any]] | None = None,
-        order_by: list[dict[str, Any]] | None = None,
+        order_by: list[OrderClause] | None = None,
         explicit_paths: dict[str, list[str]] | None = None,
         session_id: str | None = None,
         limit: int = 1000,
@@ -374,7 +380,7 @@ def create_mcp_server(
             time_dimension=time_dimension,
             filters=filters,
             having=having,
-            order_by=order_by,
+            order_by=dump_order(order_by),
             explicit_paths=explicit_paths,
             session_id=session_id,
             limit=limit,
@@ -392,7 +398,7 @@ def create_mcp_server(
         filters: list[dict[str, Any]] | None = None,
         explicit_paths: dict[str, list[str]] | None = None,
         session_id: str | None = None,
-        order_by: list[dict[str, Any]] | None = None,
+        order_by: list[OrderClause] | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
         """Outer-align and compare current vs baseline metrics with cell-level calculation lineage.
@@ -415,7 +421,7 @@ def create_mcp_server(
             filters=filters,
             explicit_paths=explicit_paths,
             session_id=session_id,
-            order_by=order_by,
+            order_by=dump_order(order_by),
             limit=limit,
         )
 
@@ -495,7 +501,7 @@ def create_mcp_server(
         frame_id: str,
         columns: list[str] | None = None,
         filters: list[dict[str, Any]] | None = None,
-        order_by: list[dict[str, Any]] | None = None,
+        order_by: list[OrderClause] | None = None,
         cursor: str | None = None,
         page_size: int | None = None,
         delivery_mode: str = "preview",
@@ -520,7 +526,7 @@ def create_mcp_server(
                 frame_id,
                 columns=columns,
                 filters=filters,
-                order_by=order_by,
+                order_by=dump_order(order_by),
                 cursor=cursor,
                 page_size=page_size,
                 delivery_mode=delivery_mode,
