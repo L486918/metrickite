@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
@@ -205,3 +206,78 @@ def test_invalid_frame_requests_repair(tmp_path, model_yaml_path, warehouse_db):
             await deps.observer.db.close()
 
     asyncio.run(run())
+
+
+def test_output_retry_budget_allows_multiple_repairs(tmp_path, model_yaml_path, warehouse_db):
+    ws = Workspace(model_yaml_path, warehouse_db, tmp_path / "sessions")
+    sid = ws.store.create_session()
+    assert ws.engine.query_metrics(**QUERY, dimensions=["dim_store.region"], session_id=sid)["ok"]
+
+    # Case 1: two validation errors followed by a valid response succeed under output=3.
+    events_ok = []
+    attempts = 0
+
+    def repair_model(messages, info):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            data = {"template": "{a}{a}", "bindings": [binding()]}
+        elif attempts == 2:
+            data = {"template": "{region}", "bindings": [binding(token="region", column="dim_store.region")]}
+        else:
+            data = {"template": "暂时没有结果"}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, data)])
+
+    async def run_ok():
+        deps = await make_deps(ws, events_ok)
+        deps.session_id = sid
+        try:
+            result = await analyze("问题", deps, model=FunctionModel(repair_model))
+            assert result["template"] == "暂时没有结果"
+            assert attempts == 3
+            assert [e[0] for e in events_ok] == ["validation_retry", "validation_retry"]
+            assert "一一对应" in events_ok[0][1]["message"]
+            assert "不是数字" in events_ok[1][1]["message"]
+        finally:
+            await deps.observer.db.close()
+
+    asyncio.run(run_ok())
+
+    # Case 2: four consecutive validation errors exhaust output=3 and record 3 retries + 1 failure.
+    events_fail = []
+
+    def always_bad_model(messages, info):
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name,
+                    {"template": "{region}", "bindings": [binding(token="region", column="dim_store.region")]},
+                )
+            ]
+        )
+
+    async def run_fail():
+        deps = await make_deps(ws, events_fail)
+        deps.session_id = sid
+        try:
+            with pytest.raises(UnexpectedModelBehavior) as exc_info:
+                await analyze("问题", deps, model=FunctionModel(always_bad_model))
+            assert type(exc_info.value).__name__ == "OutputRetriesExceeded"
+            assert [e[0] for e in events_fail] == [
+                "validation_retry",
+                "validation_retry",
+                "validation_retry",
+            ]
+            steps = await deps.observer.db.trace(deps.observer.message_id)
+            assert [s["tool"] for s in steps] == [
+                "validation_retry",
+                "validation_retry",
+                "validation_retry",
+                "validation_failed",
+            ]
+            assert deps.observer.last_validation_error is not None
+            assert "不是数字" in deps.observer.last_validation_error
+        finally:
+            await deps.observer.db.close()
+
+    asyncio.run(run_fail())

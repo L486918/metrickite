@@ -189,7 +189,7 @@ flowchart LR
 
 #### 2. 单例 Agent 与声明式工具（`agent/runner.py`）
 - 使用单例 `studio_agent: Agent[StudioDeps, StudioAnswer]`，通过 `StudioDeps` 注入每轮隔离的 `engine`、`session_id`、`mode`、`observer`。
-- 配置重试预算：`AgentRetries(tools=2, output=1)`。
+- 配置重试预算：`AgentRetries(tools=2, output=3)`。
 - 注册 6 个强类型工具（所有核心工具调用均经 `_run_core()` 在线程中执行并转换结构化错误）：
 
 | 工具名 | 作用 | 关键约束 |

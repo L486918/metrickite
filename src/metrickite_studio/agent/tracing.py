@@ -55,6 +55,7 @@ class TraceCapability(AbstractCapability[Any]):
         self.message_id = message_id
         self.emit = emit
         self.step = 0
+        self.last_validation_error: str | None = None
 
     async def wrap_tool_execute(
         self,
@@ -105,11 +106,15 @@ class TraceCapability(AbstractCapability[Any]):
         )
         return model_result
 
-    async def record_validation_error(self, retry: int, message: str) -> None:
+    async def record_validation_error(
+        self, retry: int, message: str, *, max_retries: int = 1
+    ) -> None:
         self.step += 1
-        event = "validation_retry" if retry == 0 else "validation_failed"
+        self.last_validation_error = message
+        retrying = retry < max_retries
+        event = "validation_retry" if retrying else "validation_failed"
         await self.db.add_step(
             self.message_id, self.step, event, {}, {"message": message}, None, 0, "error"
         )
-        if retry == 0:
+        if retrying:
             self.emit(event, {"step": self.step, "message": message})

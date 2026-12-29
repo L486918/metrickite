@@ -121,8 +121,17 @@ async def stream_turn(
             detail = sanitize_model_error(exc)
             message = detail["message"]
             reason = detail.get("reason")
+            extra = (
+                f" | last_validation_error={observer.last_validation_error}"
+                if observer.last_validation_error
+                else ""
+            )
             logger.error(
-                "Studio analysis failed [%s] %s %s", message_id, reason or detail["code"], message
+                "Studio analysis failed [%s] %s %s%s",
+                message_id,
+                reason or detail["code"],
+                message,
+                extra,
             )
             observer.step += 1
             await db.add_step(

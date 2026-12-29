@@ -50,7 +50,7 @@ class StudioDeps:
 studio_agent: Agent[StudioDeps, StudioAnswer] = Agent(
     deps_type=StudioDeps,
     output_type=StudioAnswer,
-    retries=AgentRetries(tools=2, output=1),
+    retries=AgentRetries(tools=2, output=3),
     instructions=STUDIO_INSTRUCTIONS,
 )
 
@@ -270,7 +270,9 @@ async def validate_studio_answer(ctx: RunContext[StudioDeps], output: StudioAnsw
             else "证据不可用，请重新查询。"
         )
         if deps.observer is not None:
-            await deps.observer.record_validation_error(ctx.retry, hint)
+            await deps.observer.record_validation_error(
+                ctx.retry, hint, max_retries=ctx.max_retries
+            )
         raise ModelRetry(hint) from exc
     return output
 
