@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from metrickite_studio.agent import configure_studio_observability, shutdown_studio_observability
 from metrickite_studio.api.routes import catalog, lineage, sources, threads, workspace
 from metrickite_studio.dal import StudioDB
 from metrickite_studio.services.sources import SourceError, Sources
@@ -30,10 +32,13 @@ def create_app(
     async def lifespan(_app: FastAPI):
         await database.initialize()
         await source_manager.reload(startup=True)
+        otel_provider = configure_studio_observability()
+        _app.state.otel_provider = otel_provider
         try:
             yield
         finally:
             await database.close()
+            await asyncio.to_thread(shutdown_studio_observability, otel_provider)
 
     app = FastAPI(title="MetricKite Studio", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])

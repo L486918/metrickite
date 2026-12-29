@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from time import perf_counter
 from typing import Any, Literal
 
+from opentelemetry.trace import Status, StatusCode
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
@@ -23,6 +24,11 @@ from metrickite_studio.agent import (
     TraceCapability,
     analyze,
     build_history,
+)
+from metrickite_studio.agent.observability import (
+    include_content_enabled,
+    record_answer_delivery_attributes,
+    studio_turn_span,
 )
 from metrickite_studio.dal import StudioDB
 from metrickite_studio.services.workspace import Workspace
@@ -97,6 +103,7 @@ async def stream_turn(
     prompt: str,
     mode: Literal["strict", "normal"],
     prior: list[dict[str, Any]],
+    tracer_provider: Any | None = None,
 ) -> AsyncIterator[str]:
     """Run one analysis turn, streaming PydanticAI tool and validation events as SSE."""
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
@@ -111,48 +118,69 @@ async def stream_turn(
         session_id=thread["metrickite_session_id"],
         mode=mode,
         observer=observer,
+        tracer_provider=tracer_provider,
     )
 
     async def run() -> None:
         started = perf_counter()
-        try:
-            answer = await analyze(prompt, deps, model=agent_model, history=build_history(prior))
-        except Exception as exc:  # noqa: BLE001 - sanitize provider errors inside the SSE stream
-            detail = sanitize_model_error(exc)
-            message = detail["message"]
-            reason = detail.get("reason")
-            extra = (
-                f" | last_validation_error={observer.last_validation_error}"
-                if observer.last_validation_error
-                else ""
-            )
-            logger.error(
-                "Studio analysis failed [%s] %s %s%s",
-                message_id,
-                reason or detail["code"],
-                message,
-                extra,
-            )
-            observer.step += 1
-            await db.add_step(
-                message_id,
-                observer.step,
-                "error",
-                {},
-                detail,
-                None,
-                round((perf_counter() - started) * 1000),
-                "error",
-            )
-            await db.finish(
-                message_id, f"{message}\n\n{reason}" if reason else message, status="error"
-            )
-            emit("error", detail)
-        else:
-            await db.finish(message_id, **answer)
-            emit("answer_final", answer)
-        finally:
-            queue.put_nowait(None)
+        with studio_turn_span(
+            thread_id=thread["id"],
+            session_id=thread["metrickite_session_id"],
+            message_id=message_id,
+            mode=mode,
+            prompt=prompt,
+            workspace_id=thread.get("workspace_id"),
+            tracer_provider=tracer_provider,
+        ) as turn_span:
+            try:
+                answer = await analyze(prompt, deps, model=agent_model, history=build_history(prior))
+            except Exception as exc:  # noqa: BLE001 - sanitize provider errors inside the SSE stream
+                detail = sanitize_model_error(exc)
+                message = detail["message"]
+                reason = detail.get("reason")
+                if turn_span.is_recording():
+                    turn_span.set_attribute("metrickite.error_code", detail["code"])
+                    if observer.last_validation_error:
+                        turn_span.set_attribute(
+                            "metrickite.last_validation_error", observer.last_validation_error
+                        )
+                    turn_span.set_status(Status(StatusCode.ERROR, reason or detail["code"]))
+                extra = (
+                    f" | last_validation_error={observer.last_validation_error}"
+                    if observer.last_validation_error
+                    else ""
+                )
+                logger.error(
+                    "Studio analysis failed [%s] %s %s%s",
+                    message_id,
+                    reason or detail["code"],
+                    message,
+                    extra,
+                )
+                observer.step += 1
+                await db.add_step(
+                    message_id,
+                    observer.step,
+                    "error",
+                    {},
+                    detail,
+                    None,
+                    round((perf_counter() - started) * 1000),
+                    "error",
+                )
+                await db.finish(
+                    message_id, f"{message}\n\n{reason}" if reason else message, status="error"
+                )
+                emit("error", detail)
+            else:
+                if turn_span.is_recording():
+                    record_answer_delivery_attributes(turn_span, answer)
+                    if include_content_enabled():
+                        turn_span.set_attribute("langfuse.trace.output", answer["template"])
+                await db.finish(message_id, **answer)
+                emit("answer_final", answer)
+            finally:
+                queue.put_nowait(None)
 
     task = asyncio.create_task(run())
     try:

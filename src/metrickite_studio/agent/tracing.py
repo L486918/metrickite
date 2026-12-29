@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 
+from metrickite.observability import enrich_tool_span
 from metrickite_studio.dal import StudioDB
 
 _STRIPPED_RESULT_KEYS = frozenset({"cell_evidence_ids", "compiled_sql", "limit_probe_sql"})
@@ -89,6 +90,7 @@ class TraceCapability(AbstractCapability[Any]):
 
         elapsed = round((perf_counter() - started) * 1000)
         if isinstance(result, dict):
+            enrich_tool_span(name, result)
             summary = {k: result[k] for k in _SUMMARY_KEYS if k in result}
             frame_id = result.get("frame_id")
             status = "ok" if result.get("ok") else "error"

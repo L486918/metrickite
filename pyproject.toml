@@ -23,6 +23,12 @@ studio = [
     "pydantic-ai-slim[openai]>=2.84,<3",
     "python-dotenv>=1.0",
     "aiosqlite>=0.20",
+    "opentelemetry-sdk>=1.28",
+    "opentelemetry-exporter-otlp-proto-http>=1.28",
+]
+observability = [
+    "opentelemetry-sdk>=1.28",
+    "opentelemetry-exporter-otlp-proto-http>=1.28",
 ]
 dbt = [
     "dbt-duckdb>=1.11.1",

@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
+from opentelemetry.trace import Status, StatusCode
 from pydantic import Field
 from pydantic_ai import Agent, AgentRetries, ModelRetry, RunContext
 from pydantic_ai.models import Model
@@ -19,6 +20,11 @@ from metrickite.runtime.frame_reader import read_frame
 
 from metrickite_studio.agent.guardrails import StudioAnswer, resolve_answer
 from metrickite_studio.agent.llm import configured_model
+from metrickite_studio.agent.observability import (
+    build_instrumentation_capability,
+    record_answer_delivery_attributes,
+    validation_span,
+)
 from metrickite_studio.agent.tracing import TraceCapability
 
 STUDIO_INSTRUCTIONS = (
@@ -45,9 +51,11 @@ class StudioDeps:
     mode: Literal["strict", "normal"] = "strict"
     observer: TraceCapability | None = None
     resolved_answer: dict[str, Any] | None = None
+    tracer_provider: Any | None = None
 
 
 studio_agent: Agent[StudioDeps, StudioAnswer] = Agent(
+    name="metrickite-studio",
     deps_type=StudioDeps,
     output_type=StudioAnswer,
     retries=AgentRetries(tools=2, output=3),
@@ -254,26 +262,40 @@ async def read_frame_rows(
 @studio_agent.output_validator
 async def validate_studio_answer(ctx: RunContext[StudioDeps], output: StudioAnswer) -> StudioAnswer:
     deps = ctx.deps
-    try:
-        deps.resolved_answer = await asyncio.to_thread(
-            resolve_answer,
-            output,
-            deps.engine.session_store,
-            deps.session_id,
-            allow_literals=(deps.mode == "normal" or ctx.retry > 0),
-            catalog=deps.engine.catalog,
-        )
-    except (SemanticEngineError, ValueError, OSError, KeyError, IndexError) as exc:
-        hint = (
-            str(exc)
-            if isinstance(exc, (SemanticEngineError, ValueError))
-            else "证据不可用，请重新查询。"
-        )
-        if deps.observer is not None:
-            await deps.observer.record_validation_error(
-                ctx.retry, hint, max_retries=ctx.max_retries
+    with validation_span(
+        retry=ctx.retry,
+        max_retries=ctx.max_retries,
+        mode=deps.mode,
+        tracer_provider=deps.tracer_provider,
+    ) as span:
+        try:
+            deps.resolved_answer = await asyncio.to_thread(
+                resolve_answer,
+                output,
+                deps.engine.session_store,
+                deps.session_id,
+                allow_literals=(deps.mode == "normal" or ctx.retry > 0),
+                catalog=deps.engine.catalog,
             )
-        raise ModelRetry(hint) from exc
+        except (SemanticEngineError, ValueError, OSError, KeyError, IndexError) as exc:
+            hint = (
+                str(exc)
+                if isinstance(exc, (SemanticEngineError, ValueError))
+                else "证据不可用，请重新查询。"
+            )
+            if span.is_recording():
+                span.set_attribute("metrickite.validation.ok", False)
+                span.set_attribute("metrickite.validation.will_retry", ctx.retry < ctx.max_retries)
+                span.set_attribute("metrickite.validation.error", hint)
+                span.set_status(Status(StatusCode.ERROR, hint))
+            if deps.observer is not None:
+                await deps.observer.record_validation_error(
+                    ctx.retry, hint, max_retries=ctx.max_retries
+                )
+            raise ModelRetry(hint) from exc
+        if span.is_recording():
+            span.set_attribute("metrickite.validation.ok", True)
+            record_answer_delivery_attributes(span, deps.resolved_answer)
     return output
 
 
@@ -293,7 +315,12 @@ async def analyze(
             active_model = built
         else:
             active_model = model
-        capabilities = [deps.observer] if deps.observer is not None else ()
+        capabilities: list[Any] = []
+        instrumentation = build_instrumentation_capability(tracer_provider=deps.tracer_provider)
+        if instrumentation is not None:
+            capabilities.append(instrumentation)
+        if deps.observer is not None:
+            capabilities.append(deps.observer)
         await studio_agent.run(
             prompt,
             deps=deps,

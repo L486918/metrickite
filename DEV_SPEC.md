@@ -287,6 +287,9 @@ Studio 采用职责分离的**本地双存储**：
 ### 3.7 白盒可观测性与可选 OpenTelemetry 集成
 
 - **Studio 内置白盒追踪**：每次问数的所有工具入参、摘要、耗时、关联 `frame_id` 与验证重试记录实时落入 `trace_steps`，并在右侧抽屉「技术 & Trace」页签分页展示。
+- **Studio OTel / Langfuse 链路追踪（`src/metrickite_studio/agent/observability.py`）**：
+  - 在 `app.py` 的 `lifespan` 中按 `.env` / 环境变量自动装配 OTLP/HTTP `TracerProvider`（兼容标准 `OTEL_EXPORTER_OTLP_*` 与 Langfuse `LANGFUSE_PUBLIC_KEY` + `LANGFUSE_SECRET_KEY` 快捷配置），未配置或缺少 SDK 时自动降级为 No-Op。
+  - 通过 PydanticAI `Instrumentation` capability 置于 `capabilities` 最外层（`TraceCapability` 之前），原生输出符合 OTel GenAI 语义规范的 Span 树：`metrickite.studio.turn`（含 `langfuse.session.id`）→ `invoke_agent metrickite-studio` → `chat {model}` / `execute_tool {tool_name}`（复用 `enrich_tool_span` 附加 `frame_id`、`compiled_sql`、`evidence_id`）→ `metrickite.duckdb_query`，并为每次 `@output_validator` 补齐 `metrickite.studio.validate_answer` 子 Span（记录重试原因、`degraded`、`metrickite.has_llm_numbers`、`metrickite.delivery_verified`、`metrickite.evidence_ids`）。
 - **Core / MCP 零依赖 OTel 埋点（`src/metrickite/observability/`）**：
   - `__init__.py` 与 `spans.py` 仅依赖 FastMCP 自带的 `opentelemetry-api`（未配置 SDK 时零开销 No-Op）。
   - `observed_tool` 装饰器自动在失败响应上标记 `failure_stage`（`workspace` / `validation` / `frame_read` / `execution`）并附加 `metrickite.*` 属性。
