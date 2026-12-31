@@ -12,7 +12,6 @@ from typing import Any
 import duckdb
 import pytest
 
-from benchmarks.fixtures import star
 from metrickite import cli, load_catalog
 from metrickite.mcp_server.server import create_mcp_server
 
@@ -259,7 +258,7 @@ def test_generated_model_calendar_and_saved_monthly_amounts(tmp_path, capsys, pu
     """Use the same generated model for planning, grouping and cold frame retrieval."""
     db = tmp_path / "receipts.duckdb"
     with duckdb.connect(str(db)) as conn:
-        conn.execute(star(renamed=True))
+        conn.execute((ROOT_DIR / "tests" / "fixtures" / "receipts.sql").read_text(encoding="utf-8"))
         conn.execute("ALTER TABLE receipts ADD COLUMN unit_price DECIMAL(10,2) DEFAULT 3.10")
         expected = conn.execute("""
             SELECT strftime(c.cl_day, '%Y-%m'), p.pr_brand, SUM(r.amount)
